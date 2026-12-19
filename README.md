@@ -6,6 +6,24 @@
 
 ---
 
+## 示例截图
+
+以下为深度分析（抽样 6 段）的实际界面截图，点击图片可查看大图。
+
+**25 fps 插帧（补帧）至 60 fps**
+
+![25 fps 插帧（补帧）至 60 fps 的界面示例](doc/screenshots/1-25fps-to-60fps-interpolation.png)
+
+**混合帧率（原生 50 fps 特征段 + 25 fps 重复帧段）**
+
+![混合帧率的界面示例](doc/screenshots/2-mixed-frame-rate.png)
+
+**原生 50 fps**
+
+![原生 50 fps 的界面示例](doc/screenshots/3-native-50fps.png)
+
+---
+
 ## 核心特性
 
 - **拖入即分析**：支持 `MP4 / MKV / MOV / TS / M2TS / AVI / WEBM / FLV / WMV`，拖入窗口任意位置或点击顶部虚线框选择文件即可开始；拖入新文件时自动清空上次结果。
@@ -128,7 +146,7 @@ HFR-Analyzer/
 ├─ charts.py          # 原生矢量图表组件与悬停提示
 ├─ assets/            # 应用图标（hfr_analyzer.ico / hfr_analyzer.png）与界面小图标
 ├─ .github/workflows/ # GitHub Actions：推送 v* 标签时自动构建 Windows exe 并上传 Release
-├─ doc/               # 高帧率视频分析 SOP 与踩坑记录
+├─ doc/               # 高帧率视频分析 SOP、示例截图（doc/screenshots/）与踩坑记录
 ├─ requirements.txt   # Python 依赖
 ├─ LICENSE            # MIT 许可证
 └─ README.md          # 说明文档

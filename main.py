@@ -53,6 +53,7 @@ from analyzer import AnalysisResult, analyze_video, format_markdown_report
 from charts import ModHistChart, RScoresChart, SpectrumChart, TimelineChart, set_chart_theme
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".ts", ".m2ts", ".avi", ".webm", ".flv", ".wmv"}
+APP_VERSION = "1.0.0"
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "hfr_analyzer.ico")
 ASSET_DIR = os.path.dirname(ICON_PATH).replace("\\", "/")
 
@@ -845,7 +846,7 @@ class DropZone(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("高帧率视频分析工具 (HFR Analyzer)")
+        self.setWindowTitle(f"高帧率视频分析工具 (HFR Analyzer) v{APP_VERSION}")
         self.setWindowIcon(QIcon(ICON_PATH))
         self.setMinimumSize(940, 680)
         self.setAcceptDrops(True)

@@ -87,6 +87,6 @@ jobs:
           tag="${{ steps.version.outputs.tag }}"
           asset="${{ steps.version.outputs.asset }}"
           if ! gh release view "$tag" >/dev/null 2>&1; then
-            gh release create "$tag" --title "HFR Analyzer $tag" --notes ""
+            gh release create "$tag" --title "HFR Analyzer $tag" --generate-notes
           fi
           gh release upload "$tag" "dist/$asset" --clobber

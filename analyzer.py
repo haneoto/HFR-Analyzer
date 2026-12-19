@@ -13,6 +13,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -28,8 +29,19 @@ DUP_PKT_BYTES = 200
 
 
 def find_binary(name: str) -> Optional[str]:
-    """Find ffmpeg/ffprobe executable in PATH."""
-    return shutil.which(name)
+    """Find ffmpeg/ffprobe in PATH, then next to the executable/app directory."""
+    found = shutil.which(name)
+    if found:
+        return found
+    exe = name + (".exe" if os.name == "nt" else "")
+    roots = [os.path.dirname(os.path.abspath(__file__))]
+    if getattr(sys, "frozen", False):
+        roots.insert(0, os.path.dirname(os.path.abspath(sys.executable)))
+    for root in roots:
+        candidate = os.path.join(root, exe)
+        if os.path.isfile(candidate):
+            return candidate
+    return None
 
 
 def parse_frac(val: str) -> float:

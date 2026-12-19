@@ -5,6 +5,11 @@ __pycache__/
 .venv/
 venv/
 
+# PyInstaller
+build/
+dist/
+*.spec
+
 # Agent scratch / local diagnostics (may contain real media paths and titles)
 .agent/
 .memory/

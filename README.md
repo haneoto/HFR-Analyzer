@@ -35,20 +35,30 @@
 
 ## 安装与启动
 
-### 1. 安装依赖
+### 方式一：下载预编译版（Windows x64，无需安装 Python）
+
+1. 打开 [Releases](https://github.com/haneoto/HFR-Analyzer/releases)，下载最新的 `HFR-Analyzer-v*-windows-x64.zip` 并解压。
+2. 按下方“配置 FFmpeg”准备好 `ffmpeg.exe` 与 `ffprobe.exe`（预编译版不包含 FFmpeg）。
+3. 双击 `HFR-Analyzer.exe` 启动；也可以把视频文件拖到 `HFR-Analyzer.exe` 图标上直接分析。
+
+> 预编译版由 GitHub Actions 在 `v*` 标签上自动构建并上传到对应 Release，对应源码即该标签版本；仅提供 Windows x64。
+
+### 方式二：从源码运行
+
+#### 1. 安装依赖
 
 ```bash
-pip install PySide6 numpy
+pip install -r requirements.txt
 ```
 
-### 2. 配置 FFmpeg
+#### 2. 配置 FFmpeg
 
 选择以下任意一种方式即可：
 
 - **方式一（推荐）**：安装 FFmpeg，并将包含 `ffmpeg.exe` 与 `ffprobe.exe` 的 `bin` 目录加入系统环境变量 `PATH`。
-- **方式二（便携）**：直接将 `ffmpeg.exe` 与 `ffprobe.exe` 复制到本程序所在目录（与 `run_analyzer.bat` 同级）。
+- **方式二（便携）**：直接将 `ffmpeg.exe` 与 `ffprobe.exe` 复制到本程序所在目录（与 `main.py` / `run_analyzer.bat` 同级；预编译版则为 `HFR-Analyzer.exe` 同级）。
 
-### 3. 启动程序
+#### 3. 启动程序
 
 - 双击 **`run_analyzer.bat`** 启动图形界面；
 - 也可以直接把视频文件拖到 **`run_analyzer.bat`** 图标上，启动后会自动开始分析；
@@ -117,6 +127,7 @@ HFR-Analyzer/
 ├─ analyzer.py        # 核心分析引擎（元数据 / 包统计 / 像素分析 / 判定）
 ├─ charts.py          # 原生矢量图表组件与悬停提示
 ├─ assets/            # 应用图标（hfr_analyzer.ico / hfr_analyzer.png）与界面小图标
+├─ .github/workflows/ # GitHub Actions：推送 v* 标签时自动构建 Windows exe 并上传 Release
 ├─ doc/               # 高帧率视频分析 SOP 与踩坑记录
 ├─ requirements.txt   # Python 依赖
 ├─ LICENSE            # MIT 许可证
@@ -138,6 +149,14 @@ HEVC/H.265 编码器的 B 帧金字塔（`miniGOP=4/8/16`）会按参考层级�
 
 **Q：报告导出时不想暴露文件名或剧集信息怎么办？**
 取消勾选“分析报告”标签页的**“图表和报告中包含文件名”**即可：导出图标题下方留空，报告标题下一行显示“样本视频”，导出图片默认文件名也使用“样本视频”。该选项会记住上次选择。
+
+---
+
+## 自动构建与发布
+
+推送 `v*` 标签（如 `v1.0.1`）后，[`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml) 会在 `windows-latest` 上用 PyInstaller 构建 `HFR-Analyzer.exe`，离屏冒烟启动通过后打包为 `HFR-Analyzer-<tag>-windows-x64.zip`，并自动创建或更新对应 Release 的附件。发布前请确保 `main.py` 中的 `APP_VERSION` 与标签一致（工作流会校验）。
+
+手动触发（`workflow_dispatch`）只生成 Actions artifact，不会创建 Release。
 
 ---
 

@@ -39,7 +39,7 @@
 
 1. 打开 [Releases](https://github.com/haneoto/HFR-Analyzer/releases)，下载最新的 `HFR-Analyzer-v*-windows-x64.zip` 并解压。
 2. 按下方“配置 FFmpeg”准备好 `ffmpeg.exe` 与 `ffprobe.exe`（预编译版不包含 FFmpeg）。
-3. 双击 `HFR-Analyzer.exe` 启动；也可以把视频文件拖到 `HFR-Analyzer.exe` 图标上直接分析。
+3. 双击 `HFR Analyzer.exe` 启动；也可以把视频文件拖到 `HFR Analyzer.exe` 图标上直接分析。
 
 > 预编译版由 GitHub Actions 在 `v*` 标签上自动构建并上传到对应 Release，对应源码即该标签版本；仅提供 Windows x64。
 
@@ -56,7 +56,7 @@ pip install -r requirements.txt
 选择以下任意一种方式即可：
 
 - **方式一（推荐）**：安装 FFmpeg，并将包含 `ffmpeg.exe` 与 `ffprobe.exe` 的 `bin` 目录加入系统环境变量 `PATH`。
-- **方式二（便携）**：直接将 `ffmpeg.exe` 与 `ffprobe.exe` 复制到本程序所在目录（与 `main.py` / `run_analyzer.bat` 同级；预编译版则为 `HFR-Analyzer.exe` 同级）。
+- **方式二（便携）**：直接将 `ffmpeg.exe` 与 `ffprobe.exe` 复制到本程序所在目录（与 `main.py` / `run_analyzer.bat` 同级；预编译版则为 `HFR Analyzer.exe` 同级）。
 
 #### 3. 启动程序
 
@@ -154,7 +154,7 @@ HEVC/H.265 编码器的 B 帧金字塔（`miniGOP=4/8/16`）会按参考层级�
 
 ## 自动构建与发布
 
-推送 `v*` 标签（如 `v1.0.1`）后，[`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml) 会在 `windows-latest` 上用 PyInstaller 构建 `HFR-Analyzer.exe`，离屏冒烟启动通过后打包为 `HFR-Analyzer-<tag>-windows-x64.zip`，并自动创建或更新对应 Release 的附件。发布前请确保 `main.py` 中的 `APP_VERSION` 与标签一致（工作流会校验）。
+推送 `v*` 标签（如 `v1.0.2`）后，[`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml) 会在 `windows-latest` 上用 PyInstaller 构建 `HFR Analyzer.exe`，离屏冒烟启动通过后打包为 `HFR-Analyzer-<tag>-windows-x64.zip`，并自动创建或更新对应 Release 的附件。发布前请确保 `main.py` 中的 `APP_VERSION` 与标签一致（工作流会校验）。
 
 手动触发（`workflow_dispatch`）只生成 Actions artifact，不会创建 Release。
 

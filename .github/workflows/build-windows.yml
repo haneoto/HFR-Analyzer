@@ -46,18 +46,18 @@ jobs:
       - name: Build with PyInstaller
         run: >
           python -m PyInstaller --noconfirm --clean --windowed
-          --name HFR-Analyzer --icon assets/hfr_analyzer.ico
+          --name "HFR Analyzer" --icon assets/hfr_analyzer.ico
           --add-data "assets;assets" main.py
 
       - name: Smoke test (offscreen launch)
         shell: pwsh
         run: |
           $env:QT_QPA_PLATFORM = "offscreen"
-          $p = Start-Process -FilePath "dist\HFR-Analyzer\HFR-Analyzer.exe" -PassThru
+          $p = Start-Process -FilePath "dist\HFR Analyzer\HFR Analyzer.exe" -PassThru
           Start-Sleep -Seconds 12
-          if ($p.HasExited) { throw "HFR-Analyzer.exe exited early with code $($p.ExitCode)" }
+          if ($p.HasExited) { throw "HFR Analyzer.exe exited early with code $($p.ExitCode)" }
           Stop-Process -Id $p.Id -Force
-          Write-Host "HFR-Analyzer.exe stayed alive for 12s with the offscreen Qt platform."
+          Write-Host "HFR Analyzer.exe stayed alive for 12s with the offscreen Qt platform."
 
       - name: Package zip
         shell: pwsh
@@ -65,7 +65,7 @@ jobs:
           $tag = "${{ steps.version.outputs.tag }}"
           $stage = "dist\HFR-Analyzer-$tag-windows-x64"
           New-Item -ItemType Directory -Path $stage | Out-Null
-          Copy-Item "dist\HFR-Analyzer\*" -Destination $stage -Recurse
+          Copy-Item "dist\HFR Analyzer\*" -Destination $stage -Recurse
           Copy-Item README.md, LICENSE -Destination $stage
           Compress-Archive -Path $stage -DestinationPath "dist\${{ steps.version.outputs.asset }}"
 

@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Agent scratch / local diagnostics (may contain real media paths and titles)
+.agent/
+.memory/
+
+# Local media samples and exports
+*.mp4
+*.mkv
+*.mov
+*.ts
+*.m2ts
+*.avi
+*.webm
+*.flv
+*.wmv
+hfr_report*.md
+hfr_analyzer_*.png
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

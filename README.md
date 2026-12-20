@@ -191,7 +191,7 @@ HEVC/H.265 编码器的 B 帧金字塔（`miniGOP=4/8/16`）会按参考层级�
 
 ## 自动构建与发布
 
-推送 `v*` 标签（如 `v1.0.2`）后，[`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml) 会在 `windows-latest` 上用 PyInstaller 构建 `HFR Analyzer.exe`，离屏冒烟启动通过后打包为 `HFR-Analyzer-<tag>-windows-x64.zip`，并自动创建或更新对应 Release 的附件。发布前请确保 `main.py` 中的 `APP_VERSION` 与标签一致（工作流会校验）。
+推送 `v*` 标签（如 `v1.0.3`）后，[`.github/workflows/build-windows.yml`](.github/workflows/build-windows.yml) 会在 `windows-latest` 上用 PyInstaller 构建 `HFR Analyzer.exe`，离屏冒烟启动通过后打包为 `HFR-Analyzer-<tag>-windows-x64.zip`，并自动创建或更新对应 Release 的附件。发布前请确保 `main.py` 中的 `APP_VERSION` 与标签一致（工作流会校验）。
 
 手动触发（`workflow_dispatch`）只生成 Actions artifact，不会创建 Release。
 

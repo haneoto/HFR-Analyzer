@@ -92,7 +92,12 @@ def _draw_card_frame(
         sub_font = QFont("Microsoft YaHei UI", 8)
         p.setFont(sub_font)
         p.setPen(pal["text_mut"])
-        p.drawText(title_rect, Qt.AlignRight | Qt.AlignVCenter, subtitle)
+        # Keep the subtitle in the space the title (and its ? icon) leaves free.
+        sub_left = rect.left() + 14 + hit_w + 12
+        sub_rect = QRectF(sub_left, rect.top() + 10, max(0.0, rect.right() - 14 - sub_left), 22)
+        if sub_rect.width() > 4:
+            shown = QFontMetricsF(sub_font).elidedText(subtitle, Qt.ElideRight, sub_rect.width())
+            p.drawText(sub_rect, Qt.AlignRight | Qt.AlignVCenter, shown)
 
     plot = QRectF(rect.left() + 42, rect.top() + 40, max(10.0, rect.width() - 58), max(10.0, rect.height() - 68))
     return plot, hit_rect
@@ -107,6 +112,7 @@ class _BaseChart(QWidget):
         super().__init__(parent)
         self.setMinimumHeight(185)
         self._title_hit_rect = QRectF()
+        self.hide_help_icon = False
 
     def event(self, event) -> bool:
         if event.type() == QEvent.ToolTip and self.title_tip:
@@ -161,7 +167,9 @@ class ModHistChart(_BaseChart):
     def paintEvent(self, event) -> None:
         pal = get_palette()
         p = QPainter(self)
-        plot, self._title_hit_rect = _draw_card_frame(p, QRectF(self.rect()), self.title, self.subtitle, show_help=True)
+        plot, self._title_hit_rect = _draw_card_frame(
+            p, QRectF(self.rect()), self.title, self.subtitle, show_help=not self.hide_help_icon
+        )
         if not self.counts:
             p.setPen(pal["text_mut"])
             p.setFont(QFont("Microsoft YaHei UI", 9))
@@ -240,7 +248,7 @@ class RScoresChart(_BaseChart):
         p = QPainter(self)
         rect = QRectF(self.rect())
         _, self._title_hit_rect = _draw_card_frame(
-            p, rect, "源帧率相位集中度 R", f"随机基线 ≈ {self.baseline:.3f}", show_help=True
+            p, rect, "源帧率相位集中度 R", f"随机基线 ≈ {self.baseline:.3f}", show_help=not self.hide_help_icon
         )
         plot = QRectF(80, 40, max(10.0, rect.width() - 140), max(10.0, rect.height() - 52))
         if not self.items:
@@ -324,7 +332,9 @@ class SpectrumChart(_BaseChart):
             sub = "未锁定低帧率源"
         if self.mini_gop:
             sub += f"  |  miniGOP={self.mini_gop}"
-        plot, self._title_hit_rect = _draw_card_frame(p, QRectF(self.rect()), "数据包大小 FFT 频谱", sub, show_help=True)
+        plot, self._title_hit_rect = _draw_card_frame(
+            p, QRectF(self.rect()), "数据包大小 FFT 频谱", sub, show_help=not self.hide_help_icon
+        )
         if not self.freqs or len(self.freqs) < 2:
             p.setPen(pal["text_mut"])
             p.setFont(QFont("Microsoft YaHei UI", 9))
@@ -412,14 +422,15 @@ class SpectrumChart(_BaseChart):
 
 
 class TimelineChart(_BaseChart):
-    """Whole-episode 2s window duplication percentage timeline."""
+    """Whole-episode 2s window two-sided tiny-packet asymmetry timeline."""
 
     title_tip = (
-        "每 2 秒窗口统计<b>奇数帧</b>中极小包（HEVC skip 重复帧特征）的占比；<b>只检查奇数位重复，不是通用重复帧检测</b>。<br>"
-        "• <b>绿色（&lt;10%）</b>：奇数位未见大量极小包（不能据此判原生或无重复）。<br>"
-        "• <b>黄色（10%–70%）</b>：混合过渡段。<br>"
-        "• <b>红色（≥70%）</b>：重度奇数位重复帧（典型为 25 fps → 50 fps）。<br>"
-        "<i>注：24 fps → 60 fps、25 fps → 60 fps 不能只看此图，应结合对应 mod、R 与 FFT。</i>"
+        "每 2 秒窗口分别统计<b>偶数帧与奇数帧</b>中极小包的占比，检测<b>任一侧</b>是否出现单侧极小包高度集中（重复画面可能由廉价拷贝帧承载，奇偶相位可随片段翻转）。<br>"
+        "• <b>绿色（&lt;10%）</b>：未见单侧极小包聚集（包大小只是筛查信号，不等同于原生判定）。<br>"
+        "• <b>黄色（10%–70%）</b>：单侧混合过渡。<br>"
+        "• <b>红色（≥70%）</b>：一侧 ≥70% 而另一侧 &lt;10%，重度单侧聚集，提示 25 fps → 50 fps 重复帧；深度分析模式由解码像素实测确认。<br>"
+        "• 两侧同时大量极小包多为静止/黑场，归入“其他”，不计作重复。<br>"
+        "<i>注：24→60、25→60 等非简单保持节奏不能只看此图，应结合对应 mod、R 与 FFT。</i>"
     )
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -427,9 +438,9 @@ class TimelineChart(_BaseChart):
         self.times_min: list[float] = []
         self.dup_pct: list[float] = []
         self.summary = ""
-        self.thresh_bytes = 200
+        self.thresh_bytes = 350
 
-    def set_data(self, times_min: list[float], dup_pct: list[float], summary: str = "", thresh_bytes: int = 200) -> None:
+    def set_data(self, times_min: list[float], dup_pct: list[float], summary: str = "", thresh_bytes: int = 350) -> None:
         self.times_min = list(times_min)
         self.dup_pct = list(dup_pct)
         self.summary = summary
@@ -440,7 +451,8 @@ class TimelineChart(_BaseChart):
         pal = get_palette()
         p = QPainter(self)
         plot, self._title_hit_rect = _draw_card_frame(
-            p, QRectF(self.rect()), f"全片 2s 窗口极小包占比（奇数帧 < {self.thresh_bytes}B）", self.summary, show_help=True
+            p, QRectF(self.rect()), f"单侧极小包聚集（双侧<{self.thresh_bytes}B）", self.summary,
+            show_help=not self.hide_help_icon,
         )
         if not self.times_min:
             p.setPen(pal["text_mut"])

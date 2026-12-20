@@ -8,7 +8,7 @@ import traceback
 import ctypes
 import math
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSettings, QSize, Qt, QThread, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QPointF, QRectF, QSettings, QSize, Qt, QThread, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -25,7 +25,6 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -51,6 +50,7 @@ from PySide6.QtWidgets import (
 
 from analyzer import AnalysisResult, analyze_video, format_markdown_report
 from charts import ModHistChart, RScoresChart, SpectrumChart, TimelineChart, set_chart_theme
+from html_report import build_html_report
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".ts", ".m2ts", ".avi", ".webm", ".flv", ".wmv"}
 APP_VERSION = "1.0.2"
@@ -130,6 +130,31 @@ def _theme_toggle_icon(theme: str) -> QIcon:
                     QPointF(32 * s + 17 * s * math.cos(a), 32 * s + 17 * s * math.sin(a)),
                     QPointF(32 * s + 25 * s * math.cos(a), 32 * s + 25 * s * math.sin(a)),
                 )
+        p.end()
+        icon.addPixmap(pm)
+    return icon
+
+
+def _pin_toggle_icon(theme: str, pinned: bool) -> QIcon:
+    """Draw a 'pin to top' symbol: up arrow below a horizontal top bar."""
+    if pinned:
+        color = QColor("#58a6ff" if theme == "dark" else "#0969da")
+    else:
+        color = QColor("#8b949e" if theme == "dark" else "#57606a")
+    icon = QIcon()
+    for size in (24, 32, 40, 48, 64, 96, 128):
+        pm = QPixmap(size, size)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        s = size / 64.0
+        p.scale(s, s)
+        pen = QPen(color, 7.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        p.setPen(pen)
+        # Top stop bar, long vertical shaft, and symmetric up-arrow head.
+        p.drawLine(QPointF(13.0, 11.0), QPointF(51.0, 11.0))
+        p.drawLine(QPointF(32.0, 54.0), QPointF(32.0, 23.0))
+        p.drawPolyline([QPointF(16.0, 38.0), QPointF(32.0, 22.0), QPointF(48.0, 38.0)])
         p.end()
         icon.addPixmap(pm)
     return icon
@@ -234,9 +259,17 @@ QPushButton#primaryBtn:disabled {
     border-color: #1f4b2c;
     color: #8b949e;
 }
-QPushButton#themeBtn {
+QPushButton#themeBtn, QPushButton#pinBtn {
     padding: 0px;
     border-radius: 8px;
+}
+QPushButton#pinBtn:checked {
+    background-color: #1f3a5f;
+    border-color: #58a6ff;
+}
+QPushButton#pinBtn:checked:hover {
+    background-color: #264b73;
+    border-color: #79c0ff;
 }
 QComboBox, QSpinBox {
     background-color: #161b22;
@@ -506,9 +539,17 @@ QPushButton#primaryBtn:disabled {
     border-color: #94d3a2;
     color: #ffffff;
 }
-QPushButton#themeBtn {
+QPushButton#themeBtn, QPushButton#pinBtn {
     padding: 0px;
     border-radius: 8px;
+}
+QPushButton#pinBtn:checked {
+    background-color: #ddf4ff;
+    border-color: #0969da;
+}
+QPushButton#pinBtn:checked:hover {
+    background-color: #b6e3ff;
+    border-color: #0550ae;
 }
 QComboBox, QSpinBox {
     background-color: #ffffff;
@@ -717,9 +758,9 @@ UI_COLORS = {
 
 VERDICT_STYLES_DARK = {
     "native": ("#0f2d1b", "#3fb950", "#3fb950"),
-    "interp": ("#311d11", "#f0883e", "#f0883e"),
-    "hybrid": ("#2f240d", "#d29922", "#d29922"),
-    "dup": ("#331618", "#f85149", "#f85149"),
+    "interp": ("#331618", "#f85149", "#f85149"),
+    "hybrid": ("#29280c", "#aab332", "#d4d84a"),
+    "dup": ("#311d11", "#f0883e", "#f0883e"),
     "non_hfr": ("#132338", "#58a6ff", "#58a6ff"),
     "uncertain": ("#211b33", "#bc8cff", "#bc8cff"),
     "unknown": ("#161b22", "#30363d", "#8b949e"),
@@ -727,9 +768,9 @@ VERDICT_STYLES_DARK = {
 
 VERDICT_STYLES_LIGHT = {
     "native": ("#dafbe1", "#1a7f37", "#116329"),
-    "interp": ("#fff1e5", "#bc4c00", "#953800"),
-    "hybrid": ("#fff8c5", "#9a6700", "#7d4e00"),
-    "dup": ("#ffebe9", "#cf222e", "#a40e26"),
+    "interp": ("#ffebe9", "#cf222e", "#a40e26"),
+    "hybrid": ("#f7f7d2", "#8b971b", "#5c680d"),
+    "dup": ("#fff1e5", "#bc4c00", "#953800"),
     "non_hfr": ("#ddf4ff", "#0969da", "#0550ae"),
     "uncertain": ("#fbefff", "#8250df", "#6639ba"),
     "unknown": ("#ffffff", "#d0d7de", "#57606a"),
@@ -855,10 +896,15 @@ class MainWindow(QMainWindow):
         self.current_result: AnalysisResult | None = None
         self.worker: AnalysisWorker | None = None
         self.settings = QSettings("HFRAnalyzer", "UI")
+        # Old opt-out was removed: exports always include the real filename.
+        self.settings.remove("chart_include_filename")
         saved_theme = str(self.settings.value("theme", "dark"))
         self.current_theme = saved_theme if saved_theme in ("dark", "light") else "dark"
+        self.always_on_top = _as_bool(self.settings.value("window_always_on_top", False), False)
 
         self._build_ui()
+        self._restore_analysis_preferences()
+        self._apply_always_on_top(self.always_on_top, persist=False)
         self.apply_theme(self.current_theme)
         self._restore_window_geometry()
 
@@ -879,6 +925,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self.settings.setValue("geometry", self.saveGeometry())
+        self.settings.setValue("window_always_on_top", bool(self.always_on_top))
+        self.settings.sync()
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
             self.worker.wait(1500)
@@ -915,7 +963,7 @@ class MainWindow(QMainWindow):
         ]
         for i, tip in enumerate(self._mode_tips):
             self.mode_combo.setItemData(i, tip, Qt.ToolTipRole)
-        self.mode_combo.currentIndexChanged.connect(self._update_mode_tooltip)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         self._update_mode_tooltip()
         ctrl.addWidget(self.mode_combo)
 
@@ -925,6 +973,7 @@ class MainWindow(QMainWindow):
         self.scenes_spin.setValue(6)
         self.scenes_spin.setSuffix(" 段")
         self.scenes_spin.setPrefix("  ")
+        self.scenes_spin.valueChanged.connect(self._on_scenes_changed)
         ctrl.addWidget(self.scenes_spin)
 
         ctrl.addStretch(1)
@@ -948,6 +997,18 @@ class MainWindow(QMainWindow):
         self.theme_btn.setAccessibleName("切换主题")
         self.theme_btn.clicked.connect(self._toggle_theme)
         ctrl.addWidget(self.theme_btn)
+
+        self.pin_btn = QPushButton()
+        self.pin_btn.setObjectName("pinBtn")
+        self.pin_btn.setFixedSize(34, 34)
+        self.pin_btn.setIconSize(QSize(20, 20))
+        self.pin_btn.setCursor(Qt.PointingHandCursor)
+        self.pin_btn.setCheckable(True)
+        self.pin_btn.setChecked(self.always_on_top)
+        self.pin_btn.setAccessibleName("切换窗口置顶")
+        self.pin_btn.clicked.connect(self._on_pin_clicked)
+        self._update_pin_button()
+        ctrl.addWidget(self.pin_btn)
 
         main.addLayout(ctrl)
 
@@ -1017,11 +1078,13 @@ class MainWindow(QMainWindow):
             "切点：剔除固定间隔 GOP 关键帧后，用作镜头切点近似的关键帧数；关键帧周期与 R 基于这些切点统计。"
         ))
         mlay.addWidget(self.meta_kf_lbl)
-        self.meta_dup_lbl = QLabel("<200B: -")
+        self.meta_dup_lbl = QLabel("<200B小包: -")
         self.meta_dup_lbl.setStyleSheet(meta_style)
         self.meta_dup_lbl.setToolTip(_meta_tooltip(
-            "全片数据包中小于 200B 的占比（不限奇数帧）。\n"
-            "HEVC 重复帧常表现为约 50–200B 的极小包；占比偏高提示可能存在重复帧，需结合 2s 窗口与像素级重复帧检测确认。"
+            "全片所有视频数据包（偶、奇帧一起统计）中小于 200B 的占比，是原始小包盘点量。\n"
+            "它不做奇偶单侧不对称筛选，也不使用 350B 阈值。\n"
+            "HEVC 重复帧常表现为约 50–200B 的极小包；但 200B 以上也可能出现廉价拷贝帧（实测约 200–310B）。\n"
+            "最终是否重复以深度分析的像素实测为准。"
         ))
         mlay.addWidget(self.meta_dup_lbl)
         mlay.addStretch(1)
@@ -1122,23 +1185,21 @@ class MainWindow(QMainWindow):
         rbar = QHBoxLayout()
         rbar.addStretch(1)
 
-        self.export_chart_btn = QPushButton("导出图表")
+        self.export_html_btn = QPushButton("导出 HTML")
+        self.export_html_btn.setEnabled(False)
+        self.export_html_btn.setToolTip("导出图文并茂的 HTML 报告：结论卡、构成比例、内嵌四图、判读与像素抽检表")
+        self.export_html_btn.clicked.connect(self.save_html_report)
+        rbar.addWidget(self.export_html_btn)
+
+        self.export_chart_btn = QPushButton("导出 PNG")
         self.export_chart_btn.setEnabled(False)
-        self.export_chart_btn.setToolTip("将结论卡与四张图表合成一张 PNG 图片导出（3 倍分辨率）")
+        self.export_html_btn.setEnabled(False)
+        self.export_chart_btn.setToolTip("导出 PNG 图表：将结论卡与四张图表合成一张 PNG 图片（3 倍分辨率）")
         self.export_chart_btn.clicked.connect(self.save_chart_image)
         rbar.addWidget(self.export_chart_btn)
-        save_btn = QPushButton("导出报告")
+        save_btn = QPushButton("导出 Markdown")
         save_btn.clicked.connect(self.save_report)
         rbar.addWidget(save_btn)
-
-        self.chart_name_cb = QCheckBox("图表和报告中包含文件名")
-        self.chart_name_cb.setChecked(_as_bool(self.settings.value("chart_include_filename", True), True))
-        self.chart_name_cb.setToolTip(
-            "勾选：导出图表标题下方和报告标题中显示视频文件名；\n"
-            "不勾选：图表标题下方留空，报告标题使用“样本视频”。"
-        )
-        self.chart_name_cb.toggled.connect(self._on_chart_name_toggled)
-        rbar.addWidget(self.chart_name_cb)
         rlay.addLayout(rbar)
 
         self.report_edit = QPlainTextEdit()
@@ -1175,7 +1236,7 @@ class MainWindow(QMainWindow):
         self.meta_lbl.setText("分辨率: -   |   帧率: -   |   码率: -   |   编码: -   |   ")
         self.meta_gop_lbl.setText("miniGOP: -   |   ")
         self.meta_kf_lbl.setText("关键帧: -   |   ")
-        self.meta_dup_lbl.setText("<200B: -")
+        self.meta_dup_lbl.setText("<200B小包: -")
 
         self.mod_chart.set_data([], "关键帧周期分布", "", chi2=0.0)
         self.r_chart.set_data({}, 0.04)
@@ -1239,6 +1300,55 @@ class MainWindow(QMainWindow):
         self.status_lbl.setText("分析失败")
         QMessageBox.critical(self, "分析出错", err)
 
+    def _restore_analysis_preferences(self) -> None:
+        saved_mode = str(self.settings.value("analysis_mode", "deep")).strip().lower()
+        self.mode_combo.setCurrentIndex(1 if saved_mode == "fast" else 0)
+        raw_scenes = self.settings.value("scenes_count", 6)
+        try:
+            n_scenes = int(raw_scenes)
+        except (TypeError, ValueError):
+            n_scenes = 6
+        self.scenes_spin.setValue(max(self.scenes_spin.minimum(), min(self.scenes_spin.maximum(), n_scenes)))
+
+    def _on_mode_changed(self, index: int) -> None:
+        self._update_mode_tooltip()
+        mode = "deep" if bool(self.mode_combo.itemData(index)) else "fast"
+        self.settings.setValue("analysis_mode", mode)
+        self.settings.sync()
+
+    def _on_scenes_changed(self, value: int) -> None:
+        self.settings.setValue("scenes_count", int(value))
+        self.settings.sync()
+
+    def _on_pin_clicked(self, checked: bool) -> None:
+        self._apply_always_on_top(bool(checked), persist=True)
+
+    def _apply_always_on_top(self, enabled: bool, persist: bool = True) -> None:
+        enabled = bool(enabled)
+        was_visible = self.isVisible()
+        has_flag = bool(self.windowFlags() & Qt.WindowStaysOnTopHint)
+        self.always_on_top = enabled
+        if has_flag != enabled:
+            self.setWindowFlag(Qt.WindowStaysOnTopHint, enabled)
+            if was_visible:
+                self.show()
+        if enabled and was_visible:
+            self.raise_()
+        self._update_pin_button()
+        if persist:
+            self.settings.setValue("window_always_on_top", enabled)
+            self.settings.sync()
+
+    def _update_pin_button(self) -> None:
+        if not hasattr(self, "pin_btn"):
+            return
+        self.pin_btn.setIcon(_pin_toggle_icon(self.current_theme, self.always_on_top))
+        self.pin_btn.setChecked(self.always_on_top)
+        if self.always_on_top:
+            self.pin_btn.setToolTip("窗口置顶：已开启 · 点击取消置顶")
+        else:
+            self.pin_btn.setToolTip("窗口置顶：已关闭 · 点击让窗口始终显示在最前")
+
     def _toggle_theme(self) -> None:
         self.apply_theme("light" if self.current_theme == "dark" else "dark")
 
@@ -1246,10 +1356,6 @@ class MainWindow(QMainWindow):
         idx = self.mode_combo.currentIndex()
         if 0 <= idx < len(self._mode_tips):
             self.mode_combo.setToolTip(self._mode_tips[idx])
-
-    def _on_chart_name_toggled(self, checked: bool) -> None:
-        self.settings.setValue("chart_include_filename", bool(checked))
-        self._refresh_report()
 
     def apply_theme(self, theme: str) -> None:
         if theme not in ("dark", "light"):
@@ -1261,6 +1367,7 @@ class MainWindow(QMainWindow):
             current = "深色" if theme == "dark" else "浅色"
             other = "浅色" if theme == "dark" else "深色"
             self.theme_btn.setToolTip(f"当前：{current}主题 · 点击切换到{other}主题")
+        self._update_pin_button()
 
         app = QApplication.instance()
         if app is not None:
@@ -1315,11 +1422,19 @@ class MainWindow(QMainWindow):
             f"background-color: transparent; color: {fg}; border: 1px solid {border}; "
             "border-radius: 7px; padding: 4px 12px; font-size: 14px; font-weight: 600;"
         )
+        if code in ("hybrid", "interp", "dup"):
+            caveat_color = fg
+        else:
+            caveat_color = UI_COLORS[self.current_theme]["caveat"]
+        self.verdict_caveat_lbl.setStyleSheet(
+            f"background-color: transparent; color: {caveat_color}; font-size: 12px;"
+        )
         self.verdict_badge.setVisible(True)
 
     def _on_finished(self, res: AnalysisResult) -> None:
         self.current_result = res
         self.export_chart_btn.setEnabled(True)
+        self.export_html_btn.setEnabled(True)
         self.cancel_btn.setEnabled(False)
         self.reanalyze_btn.setEnabled(True)
         self.progress_bar.setValue(100)
@@ -1349,7 +1464,7 @@ class MainWindow(QMainWindow):
         )
         self.meta_gop_lbl.setText(f"miniGOP={gop_txt}  |  ")
         self.meta_kf_lbl.setText(f"关键帧={res.total_keyframes} (切点={res.non_gop_keyframes})  |  ")
-        self.meta_dup_lbl.setText(f"<{res.dup_pkt_thresh}B={res.tiny_dup_pct:.1f}%")
+        self.meta_dup_lbl.setText(f"<{res.dup_pkt_thresh}B小包={res.tiny_dup_pct:.1f}%")
 
         self._refresh_mod_chart()
         self.r_chart.set_data(res.r_scores, res.r_random_baseline)
@@ -1361,9 +1476,9 @@ class MainWindow(QMainWindow):
             fft_target_hz,
         )
         tl_sub = (
-            f"动态 {res.win_active_pct:.1f}%  |  混合 {res.win_mixed_pct:.1f}%  |  重复 {res.win_heavy_dup_pct:.1f}%"
+            f"干净{round(res.win_active_pct)}%·混合{round(res.win_mixed_pct)}%·重度{round(res.win_heavy_dup_pct)}%"
         )
-        self.tl_chart.set_data(res.win_times_min, res.win_dup_pct, tl_sub, thresh_bytes=res.dup_pkt_thresh)
+        self.tl_chart.set_data(res.win_times_min, res.win_dup_pct, tl_sub, thresh_bytes=res.hold_pkt_thresh)
 
         self._refresh_scene_table()
         self._refresh_report()
@@ -1446,29 +1561,112 @@ class MainWindow(QMainWindow):
     def _refresh_report(self) -> None:
         if not self.current_result:
             return
-        txt = format_markdown_report(self.current_result, anonymize=not self.chart_name_cb.isChecked())
+        txt = format_markdown_report(self.current_result)
         self.report_edit.setPlainText(txt)
 
     def save_report(self) -> None:
         txt = self.report_edit.toPlainText()
         if not txt:
             return
-        path, _ = QFileDialog.getSaveFileName(self, "导出分析报告", "hfr_report.md", "Markdown (*.md)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出 Markdown 报告", f"hfr_report_{self._export_stem()}.md", "Markdown (*.md)"
+        )
         if path:
+            if not path.lower().endswith((".md", ".markdown")):
+                path += ".md"
             with open(path, "w", encoding="utf-8") as f:
                 f.write(txt)
             self.status_lbl.setText(f"已导出：{os.path.basename(path)}")
 
-    def _chart_export_name(self) -> str:
-        """Default file name: hfr_analyzer_<video stem>.png (uses 样本视频 when filename inclusion is off)."""
-        if not self.chart_name_cb.isChecked():
-            stem = "样本视频"
-        elif self.current_path:
+    def _export_stem(self) -> str:
+        """Sanitized real video stem used for default export file names (never anonymized)."""
+        if self.current_path:
             stem = os.path.splitext(os.path.basename(self.current_path))[0]
+        elif self.current_result and self.current_result.path:
+            stem = os.path.splitext(os.path.basename(self.current_result.path))[0]
         else:
-            stem = "charts"
-        safe = "".join("_" if c in '<>:"/\\|?*' else c for c in stem).strip() or "charts"
-        return f"hfr_analyzer_{safe}.png"
+            stem = "report"
+        safe = "".join("_" if c in '<>:"/\\|?*' else c for c in stem).strip()
+        return safe or "report"
+
+    def _chart_export_name(self) -> str:
+        """Default file name always embeds the real video stem."""
+        return f"hfr_analyzer_{self._export_stem()}.png"
+
+    def _html_export_name(self) -> str:
+        return f"hfr_report_{self._export_stem()}.html"
+
+    def _widget_png(self, widget, scale: float = 2.0) -> bytes:
+        """Render a widget to PNG bytes at high DPI without writing a temporary file."""
+        w, h = max(1, widget.width()), max(1, widget.height())
+        img = QImage(int(round(w * scale)), int(round(h * scale)), QImage.Format_ARGB32_Premultiplied)
+        img.fill(Qt.transparent)
+        painter = QPainter(img)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        painter.scale(scale, scale)
+        widget.render(painter, QPoint(0, 0))
+        painter.end()
+        data = QByteArray()
+        buf = QBuffer(data)
+        if not buf.open(QIODevice.WriteOnly):
+            return b""
+        ok = img.save(buf, "PNG")
+        buf.close()
+        return bytes(data) if ok else b""
+
+    def build_html_export(self) -> str:
+        """Build the complete standalone HTML report for the current result."""
+        res = self.current_result
+        if res is None:
+            return ""
+        chart_specs = [
+            (f"关键帧 mod {_best_mod_view(res)} 分布", self.mod_chart),
+            ("源帧率相位集中度 R", self.r_chart),
+            ("数据包大小 FFT 频谱", self.fft_chart),
+            ("全片 2s 窗口单侧极小包聚集", self.tl_chart),
+        ]
+        payloads = []
+        for caption, chart in chart_specs:
+            # HTML already has a larger custom hover bubble, so omit the raster ? badge.
+            prev_hide = getattr(chart, "hide_help_icon", None)
+            if prev_hide is not None:
+                chart.hide_help_icon = True
+            try:
+                png = self._widget_png(chart, 2.0)
+            finally:
+                if prev_hide is not None:
+                    chart.hide_help_icon = prev_hide
+                    chart.update()
+            payloads.append((caption, png, getattr(chart, "title_tip", "")))
+        style = VERDICT_STYLES[self.current_theme].get(res.verdict_code, VERDICT_STYLES[self.current_theme]["unknown"])
+        return build_html_report(
+            res,
+            payloads,
+            theme=self.current_theme,
+            verdict_style=style,
+            app_version=APP_VERSION,
+        )
+
+    def save_html_report(self) -> None:
+        if self.current_result is None:
+            QMessageBox.information(self, "提示", "请先完成分析，再导出 HTML 报告。")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出 HTML 报告", self._html_export_name(), "HTML 网页 (*.html)"
+        )
+        if not path:
+            return
+        if not path.lower().endswith((".html", ".htm")):
+            path += ".html"
+        try:
+            html_text = self.build_html_export()
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(html_text)
+        except OSError as exc:
+            QMessageBox.warning(self, "错误", f"HTML 报告保存失败：{exc}")
+            return
+        self.status_lbl.setText(f"已导出 HTML：{os.path.basename(path)}")
 
     def render_chart_image(self, scale: float = 3.0) -> QImage | None:
         """Compose the four overview charts into a single image."""
@@ -1507,11 +1705,10 @@ class MainWindow(QMainWindow):
         )
         p.setPen(QColor(pal["muted"]))
         p.setFont(QFont("Microsoft YaHei UI", 10))
-        if self.chart_name_cb.isChecked():
-            if self.current_path:
-                subtitle = os.path.basename(self.current_path)
-            else:
-                subtitle = ""
+        if self.current_path:
+            subtitle = os.path.basename(self.current_path)
+        elif self.current_result and self.current_result.path:
+            subtitle = os.path.basename(self.current_result.path)
         else:
             subtitle = ""
         if subtitle:
@@ -1535,7 +1732,14 @@ class MainWindow(QMainWindow):
             y = chart_y0 + row * (chh + gap)
             p.save()
             p.translate(int(x), int(y))
-            chart.render(p, QPoint(0, 0))
+            prev_hide = getattr(chart, "hide_help_icon", None)
+            if prev_hide is not None:
+                chart.hide_help_icon = True
+            try:
+                chart.render(p, QPoint(0, 0))
+            finally:
+                if prev_hide is not None:
+                    chart.hide_help_icon = prev_hide
             p.restore()
         p.end()
         return img
@@ -1543,15 +1747,15 @@ class MainWindow(QMainWindow):
     def save_chart_image(self) -> None:
         img = self.render_chart_image()
         if img is None:
-            QMessageBox.information(self, "提示", "请先完成分析，再导出图表。")
+            QMessageBox.information(self, "提示", "请先完成分析，再导出 PNG。")
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出图表", self._chart_export_name(), "PNG 图片 (*.png)"
+            self, "导出 PNG 图表", self._chart_export_name(), "PNG 图片 (*.png)"
         )
         if not path:
             return
         if img.save(path, "PNG"):
-            self.status_lbl.setText(f"已导出图表：{os.path.basename(path)}")
+            self.status_lbl.setText(f"已导出 PNG：{os.path.basename(path)}")
         else:
             QMessageBox.warning(self, "错误", "图表保存失败，请检查目标路径是否可写。")
 

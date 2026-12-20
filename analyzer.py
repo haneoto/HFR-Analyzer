@@ -26,6 +26,19 @@ _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt
 CANDIDATE_FPS = [23.976, 24.0, 24.975, 25.0, 25.025, 29.97, 30.0, 50.0, 59.94, 60.0]
 # Physical HEVC Main 10 skip-frame packet floor sits at ~80-180 B regardless of bitrate
 DUP_PKT_BYTES = 200
+# Duplicate pictures can also be carried by a cheap forward-referenced B frame a little
+# above 200 B (observed up to ~310 B) followed by the large reference original.  Screening
+# therefore looks for a *one-sided* tiny-packet population on either parity, not only odd<200.
+HOLD_PKT_BYTES = 350
+HOLD_PKT_HEAVY_PCT = 70.0
+HOLD_PKT_OTHER_MAX_PCT = 10.0
+HOLD_PKT_MIXED_PCT = 25.0
+HOLD_PKT_MIXED_OTHER_MAX_PCT = 20.0
+HOLD_PKT_SCREEN_PCT = 50.0
+HOLD_PKT_SCREEN_OTHER_MAX_PCT = 20.0
+# Decoded pixel cadence: a held frame is nearly identical to its predecessor.
+HOLD_PIX_MAE = 0.05
+HOLD_PIX_ACTIVE_MAE = 0.25
 
 
 def find_binary(name: str) -> Optional[str]:
@@ -134,6 +147,8 @@ class SceneResult:
     n_keyframes: int
     dup_lt_005: int
     dup_lt_020: int
+    zero_even_rate: float
+    zero_odd_rate: float
     med_pkt_even: float
     med_pkt_odd: float
     pkt_ratio: float
@@ -159,6 +174,7 @@ class SceneResult:
     fft_hf_30: float
     fft_mae_30: float
     gop_breakdown: list[tuple[int, float, float, float]] = field(default_factory=list)  # (off, med_KB, med_hf, med_sh)
+    hold_kind: str = ""  # "", "even" or "odd": parity of frames that hold the previous picture
 
     def fft_at(self, hz: float) -> tuple[float, float, float]:
         """Return (MAE, sharpness, HF-energy) FFT SNR at the diagnosed source rate."""
@@ -235,6 +251,8 @@ class AnalysisResult:
     analysis_mode: str = "deep"
     dup_pkt_thresh: int = DUP_PKT_BYTES
     tiny_dup_pct: float = 0.0
+    hold_pkt_thresh: int = HOLD_PKT_BYTES
+    win_hold_candidate_pct: float = 0.0
 
 
 def _detect_mini_gop(pkts_decode: list[tuple[float, float, int, bool]], fps_nom: float) -> int:
@@ -314,15 +332,91 @@ def _read_packets(
     return pkts
 
 
+def _classify_packet_window(
+    even_tiny_pct: float,
+    odd_tiny_pct: float,
+    med_even: float,
+    med_odd: float,
+    active_min_bytes: float,
+) -> tuple[str, float, bool]:
+    """Two-sided packet screening for a 2-second window.
+
+    Encoding a held picture may produce the cheap copy on either presentation parity, and
+    the following original frame can be a large packet.  The invariant is asymmetry: one
+    parity is dominated by tiny packets while the other is not.  Windows where both sides
+    are tiny are static/black-like and are deliberately not counted as frame duplication.
+
+    Returns (category, plot_score_pct, sample_candidate).
+    """
+    e, o = float(even_tiny_pct), float(odd_tiny_pct)
+    heavy_side = (e >= HOLD_PKT_HEAVY_PCT and o < HOLD_PKT_OTHER_MAX_PCT) or (
+        o >= HOLD_PKT_HEAVY_PCT and e < HOLD_PKT_OTHER_MAX_PCT
+    )
+    if heavy_side:
+        score = e if e >= o else o
+        return "heavy", score, True
+
+    mixed_side = (e >= HOLD_PKT_MIXED_PCT and o < HOLD_PKT_MIXED_OTHER_MAX_PCT) or (
+        o >= HOLD_PKT_MIXED_PCT and e < HOLD_PKT_MIXED_OTHER_MAX_PCT
+    )
+    if mixed_side:
+        score = e if e >= o else o
+        candidate = (e >= HOLD_PKT_SCREEN_PCT and o < HOLD_PKT_SCREEN_OTHER_MAX_PCT) or (
+            o >= HOLD_PKT_SCREEN_PCT and e < HOLD_PKT_SCREEN_OTHER_MAX_PCT
+        )
+        return "mixed", score, candidate
+
+    # Symmetric noise floor: no one-sided tiny-packet population and both parities
+    # carry real packet payload.  Both-high is static-like and stays in "other".
+    if e < HOLD_PKT_MIXED_OTHER_MAX_PCT and o < HOLD_PKT_MIXED_OTHER_MAX_PCT and max(med_even, med_odd) > active_min_bytes:
+        return "active", 0.0, False
+    return "other", 0.0, False
+
+
+def _scene_hold_kind(s: SceneResult) -> str:
+    """Return parity ('even'/'odd') when decoded pixels show alternating holds.
+
+    A hold needs both facts: the held parity is almost always identical to its predecessor,
+    and the other parity is genuinely active.  Requiring both excludes native static shots
+    and ordinary low-motion footage.
+    """
+    if s.n_frames < 40:
+        return ""
+    even_hold = (
+        s.mae_ratio <= 0.30
+        and s.zero_even_rate >= 0.10
+        and s.mae_odd >= HOLD_PIX_ACTIVE_MAE
+        and s.zero_odd_rate < 0.15
+    )
+    if even_hold:
+        return "even"
+    odd_hold = (
+        s.mae_ratio >= 3.0
+        and s.zero_odd_rate >= 0.10
+        and s.mae_even >= HOLD_PIX_ACTIVE_MAE
+        and s.zero_even_rate < 0.15
+    )
+    if odd_hold:
+        return "odd"
+    return ""
+
+
 def _select_sample_starts(
     fps_nom: float,
     duration_sec: float,
-    win_stats: list[tuple[int, float, float, float, float]],
+    win_stats: list[tuple[int, float, float, float, float, bool, float, float]],
     n_scenes: int,
     scene_dur_sec: float,
     bit_rate_mbps: float = 10.0,
 ) -> list[int]:
-    """Select well-spaced active sample start frames, avoiding duplicated/black edges."""
+    """Select well-spaced sample starts: both packet-screened hold candidates and clean active windows.
+
+    Sampling only windows that look "active" by packet size creates a selection bias: the
+    Some encodes present the cheap copy on the parity an odd-only screener ignores, so every
+    selected scene can actually be a held one.  Reserve about two thirds of the budget for
+    two-sided packet-screened candidates; decoded pixels in Stage 3 decide whether they are
+    real holds.
+    """
     if n_scenes <= 0 or duration_sec < scene_dur_sec + 2:
         return []
     lo_f = int(min(120.0, duration_sec * 0.08) * fps_nom)
@@ -331,33 +425,52 @@ def _select_sample_starts(
     # Bitrate-aware minimum odd-frame median packet size so low-bitrate encodes aren't starved
     min_odd_strict = 1500.0 if bit_rate_mbps < 8.0 else 4000.0
     min_odd_relaxed = 800.0 if bit_rate_mbps < 8.0 else 2000.0
+    in_range = [w for w in win_stats if lo_f <= w[0] <= hi_f]
+    hold_pool = [w for w in in_range if len(w) > 5 and bool(w[5])]
+    strict_holds = [w for w in hold_pool if w[4] >= HOLD_PKT_HEAVY_PCT]
+    loose_holds = [w for w in hold_pool if w[4] < HOLD_PKT_HEAVY_PCT]
 
-    # Prefer pure active non-duplicated windows (especially important for hybrid 50fps)
-    pure = [w for w in win_stats if w[4] == 0.0 and w[2] >= min_odd_strict and lo_f <= w[0] <= hi_f]
-    if len(pure) < n_scenes:
-        pure = [w for w in win_stats if w[4] < 10.0 and w[2] >= min_odd_relaxed and lo_f <= w[0] <= hi_f]
-    if len(pure) < n_scenes:
-        pure = [w for w in win_stats if lo_f <= w[0] <= hi_f and w[1] > 1500]
+    def even_pick(pool: list[tuple], k: int) -> list[int]:
+        if k <= 0 or not pool:
+            return []
+        idxs = sorted({int(i) for i in np.linspace(0, len(pool) - 1, min(k, len(pool))).round().astype(int)})
+        out = [pool[i][0] for i in idxs]
+        if len(out) < k:
+            for w in pool:
+                if w[0] not in out:
+                    out.append(w[0])
+                if len(out) >= k:
+                    break
+        return out
 
-    picked: list[int] = []
-    if pure:
-        # Spread evenly across candidate list index space / time
-        span_f = max(1, pure[-1][0] - pure[0][0])
-        min_gap = span_f / max(1, n_scenes + 0.5)
-        for w in pure:
-            if not picked or (w[0] - picked[-1]) >= min_gap * 0.85:
-                picked.append(w[0])
-            if len(picked) >= n_scenes:
-                break
-        if len(picked) < n_scenes:
-            idxs = np.linspace(0, len(pure) - 1, min(n_scenes, len(pure))).astype(int)
-            picked = sorted({pure[int(i)][0] for i in idxs})
+    # Two thirds of the budget goes to packet-screened candidates: the screen has decent
+    # recall but not perfect precision, so several independent candidates are needed.
+    k_hold = min(len(hold_pool), max(1, (n_scenes * 2) // 3))
+    picked: list[int] = even_pick(strict_holds, min(k_hold, len(strict_holds)))
+    if len(picked) < k_hold:
+        picked.extend(f for f in even_pick(loose_holds, k_hold - len(picked)) if f not in picked)
+    remaining = n_scenes - len(picked)
+    clean_pool = [w for w in in_range if len(w) <= 5 or not bool(w[5])]
+    if remaining > 0:
+        # Prefer symmetric, well-populated clean windows for the native-like control samples.
+        pure = [w for w in clean_pool if w[4] == 0.0 and w[2] >= min_odd_strict]
+        if len(pure) < remaining:
+            pure = [w for w in clean_pool if w[4] < 10.0 and w[2] >= min_odd_relaxed]
+        if len(pure) < remaining:
+            pure = [w for w in clean_pool if w[1] > 1500]
+        extra = even_pick(pure, remaining)
+        picked.extend(f for f in extra if f not in picked)
+        remaining = n_scenes - len(picked)
+    if remaining > 0:
+        # Last resort: fill from any unsampled in-range window, including other candidates.
+        extra = even_pick([w for w in in_range if w[0] not in picked], remaining)
+        picked.extend(f for f in extra if f not in picked)
 
     if not picked:
         # Fallback evenly spaced
         ts = np.linspace(lo_f, hi_f, n_scenes).astype(int)
         picked = [int(x) for x in ts]
-    return picked
+    return sorted(picked)[:n_scenes]
 
 
 def _analyze_scene_pixels(
@@ -418,6 +531,9 @@ def _analyze_scene_pixels(
     lin_res = np.abs(arr[1:-1] - 0.5 * (arr[:-2] + arr[2:])).mean(axis=(1, 2))
 
     d_idx = fidx[1:]
+    d_even_mask = d_idx % 2 == 0
+    zero_even_rate = float(np.mean(diff[d_even_mask] < HOLD_PIX_MAE)) if np.any(d_even_mask) else 0.0
+    zero_odd_rate = float(np.mean(diff[~d_even_mask] < HOLD_PIX_MAE)) if np.any(~d_even_mask) else 0.0
     valid_d = diff < 20.0
     if not np.any(valid_d):
         valid_d = np.ones_like(diff, dtype=bool)
@@ -473,6 +589,8 @@ def _analyze_scene_pixels(
         n_keyframes=sum(pflags),
         dup_lt_005=int(np.sum(diff < 0.05)),
         dup_lt_020=int(np.sum(diff < 0.20)),
+        zero_even_rate=zero_even_rate,
+        zero_odd_rate=zero_odd_rate,
         med_pkt_even=sz_ev,
         med_pkt_odd=sz_od,
         pkt_ratio=sz_ev / (sz_od + 1.0),
@@ -544,6 +662,13 @@ def _decide_verdict(res: AnalysisResult) -> None:
     mae_sym = (n_pure >= 2 and len(sym_scenes) >= max(2, math.ceil(n_pure * 0.6))) or (
         n_pure == 1 and len(sym_scenes) == 1
     )
+    for s in res.scenes:
+        s.hold_kind = _scene_hold_kind(s)
+    hold_scenes = [s for s in res.scenes if s.hold_kind]
+    n_hold = len(hold_scenes)
+    odd_hold = sum(1 for s in hold_scenes if s.hold_kind == "odd")
+    even_hold = sum(1 for s in hold_scenes if s.hold_kind == "even")
+    px_confirmed = n_hold > 0
 
     # Case 1: 60fps family
     if fps >= 57.0:
@@ -621,52 +746,90 @@ def _decide_verdict(res: AnalysisResult) -> None:
 
     # Case 2: 50fps family (47–53 fps)
     if 47.0 <= fps <= 53.0:
-        has_heavy_dup = res.win_heavy_dup_pct >= 10.0 or res.tiny_dup_pct >= 15.0
-        mostly_dup = res.win_heavy_dup_pct >= 65.0
+        # Packet asymmetry is a screening signal only.  In deep mode decoded pixel holds are
+        # direct evidence: they override the packet proxy both ways.  Any confirmed hold
+        # makes the file non-native even if the packet screen under-counts it; conversely,
+        # a packet-side false alarm without pixel confirmation is vetoed below.
+        pkt_hold_signal = res.win_heavy_dup_pct >= 10.0 or res.tiny_dup_pct >= 15.0
+        has_heavy_dup = px_confirmed if res.scenes else pkt_hold_signal
+        mostly_dup = res.win_heavy_dup_pct >= 65.0 and (not res.scenes or px_confirmed)
+        hold_note = ""
+        phase_note = ""
+        if px_confirmed:
+            if odd_hold and even_hold:
+                phase_note = "两种保持相位均被像素抽检命中，直接说明保持奇偶位可在片段间翻转，故全局关键帧 R(25) 与 mod 2 不锁定单一奇偶位属预期现象。"
+            else:
+                phase_note = f"本样本像素抽检命中{'奇' if odd_hold else '偶'}数帧保持；编码中保持相位可在不同片段间奇偶翻转，因此全局 R(25) 与 mod 2 未必锁定单一奇偶位。"
+            hold_note = (
+                f" 深度像素实测另有 {n_hold}/{len(res.scenes)} 段出现交替保持（奇数帧保持 {odd_hold} 段、偶数帧保持 {even_hold} 段；"
+                f"一侧帧与前帧 MAE 中位数 <{HOLD_PIX_MAE:g}，另一侧仍明显运动），这是直接解码证据而非包大小推断。"
+            )
 
         gop_note = f"检测到编码器 miniGOP = {res.mini_gop}，锐度/高频能量的周期峰需按 GOP 层级剥离。" if res.mini_gop >= 2 else ""
 
         if mostly_dup:
             res.suspected_source_fps = 25.0
             res.verdict_code = "dup"
-            res.verdict_title = "非原生 50 fps：大面积 25 fps 重复帧（假 50 fps）"
+            res.verdict_title = "非原生 50 fps：大面积 25 fps 重复帧输出"
             res.verdict_confidence = "极高"
             res.verdict_explanation = (
-                f"全片 2s 窗口中重度重复帧段（odd<{res.dup_pkt_thresh}B ≥ 70%）占比高达 {res.win_heavy_dup_pct:.1f}%，"
+                f"全片 2s 窗口中单侧极小包高度集中（任一侧 <{res.hold_pkt_thresh}B ≥ 70%，另一侧 <10%）的窗口占比高达 {res.win_heavy_dup_pct:.1f}%，"
                 f"关键帧 R(25 fps) = {r25:.4f}，mod 2 χ² = {chi2:.1f}，属于典型的 25 fps 重复帧输出。"
+                + (f"像素抽检确认 {n_hold}/{len(res.scenes)} 段存在交替保持（奇位 {odd_hold} / 偶位 {even_hold}）。" if px_confirmed else "")
             )
             return
 
         if has_heavy_dup:
+            # One neutral hybrid title regardless of which evidence branch is used.
+            # Do not use words such as "含显著重复帧段": segment-share estimates are
+            # reported separately and do not decide the headline wording.
+            hybrid_title = "混合帧率：原生 50 fps 特征段 + 25 fps 重复帧段"
+            if px_confirmed:
+                hybrid_confidence = "高" if n_hold >= 2 else "中–高"
+            else:
+                hybrid_confidence = "中"
             if pure_scenes and mae_sym and med_mae_25 < 2.5:
                 res.suspected_source_fps = 25.0
                 res.verdict_code = "hybrid"
-                res.verdict_title = "混合帧率：原生 50 fps 特征段 + 25 fps 重复帧段"
-                res.verdict_confidence = "中–高"
+                res.verdict_title = hybrid_title
+                res.verdict_confidence = hybrid_confidence
                 outlier_note = ""
                 if len(sym_scenes) < n_pure:
                     outlier_note = f"（其余 {n_pure - len(sym_scenes)} 段含闪光/快速转场等离群波动）"
                 ratio_lo, ratio_hi = (min(sym_ratios), max(sym_ratios)) if sym_ratios else (min(mae_ratios), max(mae_ratios))
                 res.verdict_explanation = (
-                    f"全片 2s 窗口（odd<{res.dup_pkt_thresh}B）中：纯动态非重复帧段占 {res.win_active_pct:.1f}%，重度重复帧段占 {res.win_heavy_dup_pct:.1f}%，混合过渡段占 {res.win_mixed_pct:.1f}%。"
+                    f"混合构成估计（全片 2s 窗口双侧包筛查，段占比非逐帧）：原生高帧特征段 ≈{res.win_active_pct:.1f}%，25 fps 重复帧段 ≈{res.win_heavy_dup_pct:.1f}%，"
+                    f"混合过渡段 ≈{res.win_mixed_pct:.1f}%，其他 ≈{res.win_other_pct:.1f}%。"
                     f"筛除重复帧后的 {n_pure} 个纯动态场景中，{len(sym_scenes)}/{n_pure} 个呈现帧间运动量 MAE 偶/奇对称（{ratio_lo:.3f}–{ratio_hi:.3f}），"
-                    f"MAE 的 25 Hz SNR 中位数 {med_mae_25:.2f}x{outlier_note}，符合原生 50 fps 特征。{gop_note}"
+                    f"MAE 的 25 Hz SNR 中位数 {med_mae_25:.2f}x{outlier_note}，符合原生 50 fps 特征。"
+                    f"{hold_note}{phase_note}{gop_note}"
                 )
                 if r25 > 0.7:
                     res.verdict_caveat = (
                         f"全部/绝大多数切点落在同一奇偶位（R(25)={r25:.4f}，χ²={chi2:.1f}），这可能来自 25 fps 时间线剪辑导出，"
                         "也无法 100% 排除极高质量且失败回退为重复帧的自适应 AI 插帧；建议人工抽查高运动纯动态段的边缘细节。"
                     )
+                elif px_confirmed:
+                    res.verdict_caveat = (
+                        "重复帧在编码中可能由前向引用的廉价帧承载、随后紧跟几乎相同的大包原始帧，且保持相位可在镜头/片段间奇偶翻转；"
+                        "因此“奇数帧小包比例”或全局 R(25) 未锁定都不能单独排除重复帧，应以逐帧像素实测为准。"
+                    )
             else:
                 res.suspected_source_fps = 25.0
                 res.verdict_code = "hybrid"
-                res.verdict_title = "混合帧率：含显著 25 fps 重复帧段（非全程原生 50 fps）"
-                res.verdict_confidence = "高" if res.scenes else "中"
+                res.verdict_title = hybrid_title
+                res.verdict_confidence = hybrid_confidence
                 res.verdict_explanation = (
-                    f"全片 2s 窗口（odd<{res.dup_pkt_thresh}B）中重度重复帧段占 {res.win_heavy_dup_pct:.1f}%，混合过渡段占 {res.win_mixed_pct:.1f}%，纯动态非重复帧段占 {res.win_active_pct:.1f}%，"
-                    f"关键帧 R(25 fps) = {r25:.4f}（mod 2 χ² = {chi2:.1f}）。"
-                    + ("" if res.scenes else "建议启用“深度分析（含抽样像素）”以核查纯动态段是原生 50 fps 还是插帧。")
+                    f"混合构成估计（全片 2s 窗口双侧包筛查，段占比非逐帧）：25 fps 重复帧段 ≈{res.win_heavy_dup_pct:.1f}%，原生高帧特征段 ≈{res.win_active_pct:.1f}%，"
+                    f"混合过渡段 ≈{res.win_mixed_pct:.1f}%，其他 ≈{res.win_other_pct:.1f}%。"
+                    f"关键帧 R(25 fps) = {r25:.4f}（mod 2 χ² = {chi2:.1f}）。{hold_note}{gop_note}"
+                    + ("" if res.scenes else "当前仅完成包筛查，建议启用“深度分析（含抽样像素）”以逐帧确认。")
                 )
+                if px_confirmed:
+                    res.verdict_caveat = (
+                        "重复帧在编码中可能由前向引用的廉价帧承载、随后紧跟几乎相同的大包原始帧，且保持相位可在镜头/片段间奇偶翻转；"
+                        "因此“奇数帧小包比例”或全局 R(25) 未锁定都不能单独排除重复帧，应以逐帧像素实测为准。"
+                    )
             return
 
         if r25 > 0.75 and chi2 > 150:
@@ -688,14 +851,54 @@ def _decide_verdict(res: AnalysisResult) -> None:
                 )
             return
 
-        res.verdict_code = "native"
-        res.verdict_title = "未发现全局补帧或重复帧特征，符合原生 50 fps"
-        res.verdict_confidence = "高" if res.scenes else "中–高"
-        res.verdict_explanation = (
-            f"全片关键帧未锁定在 25 fps 网格上（mod 2 χ² = {chi2:.1f}，R(25 fps) = {r25:.4f}，随机基线 ≈ {res.r_random_baseline:.3f}），"
-            f"重度重复帧窗口仅 {res.win_heavy_dup_pct:.1f}%。{gop_note}"
+        # Fast mode never decodes pixels.  A weak-but-real packet suspicion below the
+        # strong alarm gate must not be presented as a confident native verdict.
+        fast_weak_suspicion = (
+            not res.scenes
+            and not pkt_hold_signal
+            and (res.win_heavy_dup_pct > 0.0 or res.win_mixed_pct > 0.0 or res.win_hold_candidate_pct > 0.0)
         )
-        res.verdict_caveat = "纯统计方法无法 100% 排除按镜头重置相位的高质量 AI 插帧，如需终极确认可肉眼对比高速运动奇偶帧边缘。"
+        if fast_weak_suspicion:
+            res.verdict_code = "uncertain"
+            res.verdict_title = "快速分析：检出疑似单侧极小包窗口，无法确认原生（请用深度分析）"
+            res.verdict_confidence = "低"
+            res.verdict_explanation = (
+                f"全片 2s 窗口双侧包筛查发现重度单侧聚集 {res.win_heavy_dup_pct:.1f}%、混合过渡 {res.win_mixed_pct:.1f}%、"
+                f"可供深度分析定向抽检的候选窗口 {res.win_hold_candidate_pct:.1f}%，尚未达到快速模式强报警门槛（重度 ≥10% 或 <200B ≥15%）。"
+                "快速分析仅扫描数据包与关键帧、未解码像素，无法区分真实重复帧与编码器小包/GOP 结构，"
+                "因此既不能据此判混合，也不能确认原生。请切换到“深度分析”并重新分析。"
+            )
+            res.verdict_caveat = "快速模式零解码，仅能筛查明显的包大小异常；未触发强报警不等于原生。"
+            return
+
+        res.verdict_code = "native"
+        unconfirmed_pkt = bool(res.scenes and pkt_hold_signal and not px_confirmed)
+        if unconfirmed_pkt:
+            res.verdict_title = "未获像素确认重复帧，倾向原生 50 fps（包筛查疑似窗口已抽检排除）"
+            res.verdict_confidence = "中–高"
+            res.verdict_explanation = (
+                f"双侧包筛查发现 {res.win_heavy_dup_pct:.1f}% 的 2s 窗口单侧极小包偏多，但定向抽检的 {len(res.scenes)} 段像素均未出现交替保持；"
+                f"关键帧也未锁定 25 fps 网格（mod 2 χ² = {chi2:.1f}，R(25 fps) = {r25:.4f}，随机基线 ≈ {res.r_random_baseline:.3f}）。{gop_note}"
+            )
+        elif not res.scenes:
+            res.verdict_title = "快速筛查未见明显包/关键帧异常，倾向原生 50 fps（未做像素验证）"
+            res.verdict_confidence = "中"
+            res.verdict_explanation = (
+                f"全片关键帧未锁定在 25 fps 网格上（mod 2 χ² = {chi2:.1f}，R(25 fps) = {r25:.4f}，随机基线 ≈ {res.r_random_baseline:.3f}），"
+                f"双侧包筛查未检出重度单侧聚集或混合过渡窗口。{gop_note}"
+                "该结论仅为快速筛查倾向，未解码像素，不能确认原生。"
+            )
+        else:
+            res.verdict_title = "未发现全局补帧或重复帧特征，符合原生 50 fps"
+            res.verdict_confidence = "高"
+            res.verdict_explanation = (
+                f"全片关键帧未锁定在 25 fps 网格上（mod 2 χ² = {chi2:.1f}，R(25 fps) = {r25:.4f}，随机基线 ≈ {res.r_random_baseline:.3f}），"
+                f"双侧筛查的重度单侧极小包窗口仅 {res.win_heavy_dup_pct:.1f}%。{gop_note}"
+            )
+        if res.scenes:
+            res.verdict_caveat = "纯统计方法无法 100% 排除按镜头重置相位的高质量 AI 插帧，如需终极确认可肉眼对比高速运动奇偶帧边缘。"
+        else:
+            res.verdict_caveat = "快速模式未解码像素，只能初筛；高比例极小包、静止/黑场或自适应编码都可能干扰，确认原生请用“深度分析”。"
         return
 
     res.verdict_code = "uncertain"
@@ -853,11 +1056,14 @@ def analyze_video(
     tiny_600_pct = 100.0 * float(np.sum(size_arr < 600)) / max(1, n_total)
     tiny_1k_pct = 100.0 * float(np.sum(size_arr < 1000)) / max(1, n_total)
 
-    # 2-second window timeline (use bitrate-independent HEVC skip-frame floor DUP_PKT_BYTES)
+    # 2-second window timeline: two-sided packet asymmetry screening.  A held picture can
+    # be encoded as a cheap copy on either parity followed by a large-packet original, so
+    # both parities must be inspected.  Stage 3 confirms candidates from decoded pixels.
     win_len = max(20, int(round(2.0 * fps_nom)))
-    active_min_odd = 1000.0 if br < 8.0 else 2000.0
-    win_stats: list[tuple[int, float, float, float, float]] = []
+    active_min_bytes = 1000.0 if br < 8.0 else 2000.0
+    win_stats: list[tuple[int, float, float, float, float, bool, float, float]] = []
     w_times, w_dup, w_ratio = [], [], []
+    n_heavy = n_mixed = n_active = n_candidate = 0
     for i in range(0, n_total - win_len + 1, win_len):
         wf = frames[i:i + win_len]
         ws = size_arr[i:i + win_len]
@@ -865,17 +1071,24 @@ def analyze_video(
         od = ws[wf % 2 == 1]
         me = float(np.median(ev)) if len(ev) else 0.0
         mo = float(np.median(od)) if len(od) else 0.0
-        pct_d = 100.0 * float(np.sum(od < DUP_PKT_BYTES)) / max(1, len(od))
+        even_tiny_pct = 100.0 * float(np.mean(ev < HOLD_PKT_BYTES)) if len(ev) else 0.0
+        odd_tiny_pct = 100.0 * float(np.mean(od < HOLD_PKT_BYTES)) if len(od) else 0.0
+        category, score, candidate = _classify_packet_window(even_tiny_pct, odd_tiny_pct, me, mo, active_min_bytes)
+        if category == "heavy":
+            n_heavy += 1
+        elif category == "mixed":
+            n_mixed += 1
+        elif category == "active":
+            n_active += 1
+        if candidate:
+            n_candidate += 1
         rat = me / (mo + 1.0)
-        win_stats.append((int(wf[0]), me, mo, rat, pct_d))
+        win_stats.append((int(wf[0]), me, mo, rat, score, candidate, even_tiny_pct, odd_tiny_pct))
         w_times.append(float(wf[0]) / fps_nom / 60.0)
-        w_dup.append(pct_d)
+        w_dup.append(score)
         w_ratio.append(min(rat, 50.0))
 
     nw = max(1, len(win_stats))
-    n_heavy = sum(1 for w in win_stats if w[4] >= 70.0)
-    n_mixed = sum(1 for w in win_stats if 10.0 <= w[4] < 70.0)
-    n_active = sum(1 for w in win_stats if w[4] < 10.0 and w[2] > active_min_odd)
     n_other = len(win_stats) - n_heavy - n_mixed - n_active
 
     res = AnalysisResult(
@@ -925,6 +1138,8 @@ def analyze_video(
         analysis_mode="deep" if deep else "fast",
         dup_pkt_thresh=DUP_PKT_BYTES,
         tiny_dup_pct=tiny_dup_pct,
+        hold_pkt_thresh=HOLD_PKT_BYTES,
+        win_hold_candidate_pct=100.0 * n_candidate / nw,
     )
 
     # Stage 3: Sampled scene pixel forensics
@@ -1057,18 +1272,24 @@ def _chart_observations(res: AnalysisResult) -> list[str]:
         f"**判读**：{fft_hint}"
     )
 
-    # 4) 2-second small-packet timeline (odd-frame metric)
+    # 4) 2-second small-packet timeline (two-sided packet screening, pixel-confirmed in deep mode)
     max_win = max(res.win_dup_pct) if res.win_dup_pct else 0.0
     if res.win_heavy_dup_pct >= 65.0:
-        timeline_hint = "全片以奇数位重度重复帧段为主，提示典型的 25 fps → 50 fps 重复帧输出。"
+        timeline_hint = "全片多数窗口呈单侧极小包高度集中，提示典型的 25 fps → 50 fps 重复帧输出。"
     elif res.win_heavy_dup_pct >= 10.0:
-        timeline_hint = "存在一定比例的奇数位重复帧段，提示混合帧率或部分重复帧，需结合其他视图判断。"
+        timeline_hint = "存在一定比例的单侧极小包聚集窗口，提示混合帧率或部分重复帧，需结合像素实测判断。"
     else:
-        timeline_hint = "未见大规模奇数位重复帧段；该图仅检查奇数帧，不能单凭它排除 24→60 / 25→60 等非奇偶交替节奏。"
+        timeline_hint = "未见大规模单侧极小包聚集；该图是数据包筛查，不能单独替代像素分析或排除非奇偶交替节奏。"
+    n_hold = sum(1 for s in res.scenes if s.hold_kind)
+    hold_obs = (
+        f" 深度像素实测确认 {n_hold}/{len(res.scenes)} 段交替保持（奇数帧 {sum(1 for s in res.scenes if s.hold_kind == 'odd')} 段、偶数帧 {sum(1 for s in res.scenes if s.hold_kind == 'even')} 段）。"
+        if res.scenes else ""
+    )
     obs.append(
-        f"- **全片 2s 窗口极小包占比**：绿色动态段 {res.win_active_pct:.1f}%、黄色混合段 {res.win_mixed_pct:.1f}%、"
-        f"红色重度重复帧段 {res.win_heavy_dup_pct:.1f}%、其他 {res.win_other_pct:.1f}%；"
-        f"最大单窗奇数帧极小包占比 {max_win:.1f}%。**判读**：{timeline_hint}"
+        f"- **全片 2s 窗口双侧极小包筛查**（任一侧 <{res.hold_pkt_thresh}B 且另一侧不同时偏低）："
+        f"混合构成段占比估计：绿色原生高帧特征段 ≈{res.win_active_pct:.1f}%、黄色混合过渡段 ≈{res.win_mixed_pct:.1f}%、"
+        f"红色 25 fps 重复帧段 ≈{res.win_heavy_dup_pct:.1f}%、其他 ≈{res.win_other_pct:.1f}%（非逐帧真值）；"
+        f"最大单窗单侧聚集占比 {max_win:.1f}%，抽检候选窗口占比 {res.win_hold_candidate_pct:.1f}%。{hold_obs}**判读**：{timeline_hint}"
     )
     return obs
 
@@ -1088,6 +1309,9 @@ def _scene_observations(res: AnalysisResult) -> list[str]:
     med_mae = float(np.median([v[0] for v in fft_vals]))
     med_sharp = float(np.median([v[1] for v in fft_vals]))
     med_hf = float(np.median([v[2] for v in fft_vals]))
+    holds = [s for s in scenes if s.hold_kind]
+    odd_holds = sum(1 for s in holds if s.hold_kind == "odd")
+    even_holds = sum(1 for s in holds if s.hold_kind == "even")
 
     if avg_dup >= 25.0:
         dup_hint = "重复帧占比较高，支持含大量重复帧的判断。"
@@ -1118,16 +1342,17 @@ def _scene_observations(res: AnalysisResult) -> list[str]:
     return [
         f"- **汇总**：{n} 个抽样场景，低差异重复帧平均 {avg_dup:.1f}%"
         f"（范围 {min(dup_pcts):.1f}%–{max(dup_pcts):.1f}%）；"
-        f"MAE 偶/奇比 {min(mae_ratios):.3f}–{max(mae_ratios):.3f}。",
+        f"MAE 偶/奇比 {min(mae_ratios):.3f}–{max(mae_ratios):.3f}；"
+        f"像素确认交替保持 {len(holds)}/{n} 段（奇数帧保持 {odd_holds}、偶数帧保持 {even_holds}）。",
         f"- **判读**：{dup_hint}{sym_hint}{fft_hint}"
         f"（锐度/HF FFT 中位数 {med_sharp:.2f}x / {med_hf:.2f}x，"
         "受 miniGOP QP 周期影响，仅作辅助。）",
     ]
 
 
-def format_markdown_report(res: AnalysisResult, anonymize: bool = True) -> str:
-    """Format analysis result into a clean Markdown report."""
-    label = "样本视频" if anonymize else os.path.basename(res.path)
+def format_markdown_report(res: AnalysisResult) -> str:
+    """Format analysis result into a clean Markdown report (always includes the real filename)."""
+    label = os.path.basename(res.path) or "未命名视频"
     lines = [
         "# 高帧率视频分析报告",
         label,
@@ -1156,7 +1381,7 @@ def format_markdown_report(res: AnalysisResult, anonymize: bool = True) -> str:
         + "，".join(f"`{k:g}fps={v:.4f}`" for k, v in res.r_scores.items() if k in (23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 60.0)),
         f"- 相位重置稳健指标：相邻非 GOP 关键帧间隔 `R_step(25)`=`{res.r_step_scores.get(25.0, 0.0):.4f}`；`25→60` 余数链命中率 `{res.kf25_chain_rate * 100:.1f}%`（随机期望 ≈ `75.0%`）",
         f"- 包大小 FFT SNR：" + "，".join(f"`{k:g}Hz={v:.2f}x`" for k, v in sorted(res.pkt_fft_snr.items())),
-        f"- 2 秒窗口分层（`odd<{res.dup_pkt_thresh}B`）：纯动态非重复帧 `{res.win_active_pct:.1f}%` | 重度重复帧 `{res.win_heavy_dup_pct:.1f}%` | 混合过渡 `{res.win_mixed_pct:.1f}%` | 其他 `{res.win_other_pct:.1f}%`",
+        f"- 混合构成估计（2 秒窗口双侧包筛查的段占比，非逐帧真值）：原生高帧特征段 ≈ `{res.win_active_pct:.1f}%` | 25 fps 重复帧段 ≈ `{res.win_heavy_dup_pct:.1f}%` | 混合过渡段 ≈ `{res.win_mixed_pct:.1f}%` | 其他 ≈ `{res.win_other_pct:.1f}%`；定向抽检候选窗口占比 `{res.win_hold_candidate_pct:.1f}%`",
         f"- 极小包占比：`<{res.dup_pkt_thresh}B` `{res.tiny_dup_pct:.1f}%`，`<600B` `{res.tiny_600_pct:.1f}%`，`<1KB` `{res.tiny_1k_pct:.1f}%`",
     ]
 

@@ -14,6 +14,9 @@ dist/
 .agent/
 .memory/
 
+# Local workspace agent instructions (kept on disk, never committed)
+/AGENTS.md
+
 # Local media samples and exports
 *.mp4
 *.mkv

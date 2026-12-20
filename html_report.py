@@ -9,7 +9,7 @@ import re
 from datetime import datetime
 from typing import Sequence
 
-from analyzer import AnalysisResult, _chart_observations, _scene_observations
+from analyzer import AnalysisResult, _chart_observations, _scene_observations, format_ratio
 
 
 THEMES = {
@@ -266,8 +266,8 @@ def build_html_report(
         hz = f"{res.suspected_source_fps or 25.0:g}"
         scene_headers = [
             ("时间点", "抽样场景在视频中的起始位置（mm:ss），每段约 5 秒。"),
-            ("像素判定", "深度分析解码场景后按奇偶帧差异判定的保持类型：奇数帧保持 / 偶数帧保持表示确认存在交替重复；未确认保持表示该段未达到保持阈值。"),
-            ("低差异帧 (<0.05)", "该场景中相邻帧灰度平均差 MAE < 0.05 的帧差数量 / 总帧差数量。数值偏高（如约一半）提示存在交替保持；接近 0 或仅有少量属于连续运动，需结合偶/奇差异判断。"),
+            ("像素判定", "深度分析解码场景后判定的保持类型：奇数帧保持 / 偶数帧保持表示确认存在交替重复；2:3 下拉保持表示 5 帧周期中多个模 5 槽位保持（23.976→59.94 常见）；未确认保持表示该段未达到保持阈值。"),
+            ("低差异帧 (<0.05)", "该场景中相邻帧灰度平均差 MAE < 0.05 的帧差数量 / 总帧差数量，不等于重复帧。数值偏高（如约一半）可能是交替保持，也可能只是静止/低运动画面（静止画面会连续几十帧近零差）；需结合偶/奇差异与保持判定区分。"),
             ("MAE 偶/奇比", "偶数帧与奇数帧（作为后一帧）相对前一帧的平均绝对差之比。接近 1（约 0.85–1.15）表示奇偶运动量对称；显著偏小或偏大提示某一奇偶位置几乎保持前帧。"),
             ("Lap diff 比", "偶、奇帧间高频拉普拉斯（Laplacian）变化量之比。接近 1 表示高频细节的帧间节奏对称；该指标受转场、闪光和压缩影响，仅作辅助。"),
             ("Lin-res 比", "偶、奇帧相对前后帧线性平均的残差之比。接近 1 表明没有系统的线性混合或插值偏向；显著偏离仅作线索，需排除闪光、频闪等干扰。"),
@@ -287,14 +287,16 @@ def build_html_report(
                 pill = '<span class="pill hold">奇数帧保持</span>'
             elif kind == "even":
                 pill = '<span class="pill hold">偶数帧保持</span>'
+            elif kind == "pulldown":
+                pill = '<span class="pill hold">2:3 下拉保持</span>'
             else:
                 pill = '<span class="pill clean">未确认保持</span>'
             rows.append(
                 "<tr>"
                 f"<td><b>{mm:02d}:{ss:02d}</b></td><td>{pill}</td>"
                 f"<td>{s.dup_lt_005}/{s.n_frames - 1}</td>"
-                f"<td>{s.mae_ratio:.3f}</td><td>{s.lap_diff_ratio:.3f}</td><td>{s.lin_res_ratio:.3f}</td>"
-                f"<td>{fft_mae:.2f}x</td><td>{s.sharp_ratio:.3f}</td><td>{fft_sharp:.2f}x</td>"
+                f"<td>{format_ratio(s.mae_ratio)}</td><td>{format_ratio(s.lap_diff_ratio)}</td><td>{format_ratio(s.lin_res_ratio)}</td>"
+                f"<td>{fft_mae:.2f}x</td><td>{format_ratio(s.sharp_ratio)}</td><td>{fft_sharp:.2f}x</td>"
                 "</tr>"
             )
         scene_obs = _scene_observations(res)

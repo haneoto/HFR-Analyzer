@@ -25,6 +25,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -38,6 +39,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QStyle,
     QStyledItemDelegate,
@@ -48,8 +50,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from analyzer import AnalysisResult, analyze_video, format_markdown_report
-from charts import ModHistChart, RScoresChart, SpectrumChart, TimelineChart, set_chart_theme
+import analyzer
+from analyzer import AnalysisResult, analyze_video, format_markdown_report, format_ratio
+from charts import ModHistChart, RScoresChart, SceneEvidenceChart, SpectrumChart, TimelineChart, set_chart_theme
 from html_report import build_html_report
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".ts", ".m2ts", ".avi", ".webm", ".flv", ".wmv"}
@@ -77,11 +80,13 @@ def _best_mod_view(res: AnalysisResult) -> int:
     if 47.0 <= fps <= 53.0:
         return 2  # 25->50 / 30->60 parity, or 25fps duplicates
     if fps >= 57.0:
-        src = res.suspected_source_fps
-        if abs(src - 24.0) < 0.01:
-            return 5  # 24->60: 60/24 = 2.5
-        if abs(src - 30.0) < 0.01:
-            return 2  # 30->60: double frame
+        src = res.suspected_source_fps or 0.0
+        if abs(src - 24.0) < 0.05:
+            return 5  # 24->60 / 23.976->59.94: 2.5x
+        if abs(src - 30.0) < 0.05:
+            return 2  # 30->60 / 29.97->59.94: 2x
+        if abs(fps - 59.94) < 0.02:
+            return 5  # NTSC 60 family: default to the 23.976->59.94 2.5x grid
         # 25->60 uses 60/25 = 2.4 -> 12-frame cycle; also the default when
         # the result is native/uncertain and no source cadence was diagnosed.
         return 12
@@ -165,7 +170,10 @@ def _scene_headers(hz: float) -> list[tuple[str, str]]:
     h = f"{hz:g}"
     return [
         ("时间点", "抽样场景在视频中的起始位置（mm:ss），每段约 5 秒。"),
-        ("重复帧(<0.05)", "相邻两帧灰度平均差 MAE &lt; 0.05 的帧数。<br>• <b>0 或极少</b>：连续运动（原生或插帧）。<br>• <b>偏高（标红）</b>：混入了重复帧。"),
+        ("近零帧差(<0.05)", "相邻两帧灰度平均差 MAE &lt; 0.05 的帧数，<b>不等于重复帧</b>。<br>"
+         "• <b>0 或极少</b>：连续运动。<br>"
+         "• <b>偏高（标红）</b>：可能是重复帧，也可能只是<b>静止/低运动画面</b>——"
+         "静止画面会连续出现几十帧近零差，此时需看奇偶比与保持判定是否为“交替”模式。"),
         ("包偶/奇比", "偶数帧与奇数帧数据包中位大小之比。<br>受 B 帧金字塔（miniGOP）影响正常也会在 2–6x，<b>单独偏高不等于补帧</b>。"),
         ("MAE 偶/奇比", "<b>核心指标：</b>偶/奇帧间运动量（平均绝对差）之比。<br>• <b>接近 1.00（0.85–1.15）</b>：运动均匀对称，符合原生高帧率。<br>• <b>显著偏离（标橙）</b>：可能含重复帧或闪光转场。"),
         ("Lap diff 比", "偶/奇帧间高频（拉普拉斯）变化量之比。<br>用于剔除平滑光影变化，<b>接近 1.00</b> 表示高频细节帧间节奏对称。"),
@@ -192,6 +200,25 @@ QWidget#centralWidget, QWidget#tabPage, QScrollArea, QWidget#scrollContent {
 }
 QLabel, QCheckBox {
     background-color: transparent;
+}
+QLabel#chartNotice {
+    background-color: #1f1a0a;
+    border: 1px solid #9e6a03;
+    border-radius: 8px;
+    padding: 8px 12px;
+    color: #d29922;
+    font-size: 12px;
+}
+QPushButton#noticeJumpBtn {
+    background-color: #21262d;
+    border: 1px solid #9e6a03;
+    border-radius: 6px;
+    padding: 5px 10px;
+    color: #d29922;
+    font-size: 12px;
+}
+QPushButton#noticeJumpBtn:hover {
+    background-color: #30363d;
 }
 QCheckBox {
     spacing: 7px;
@@ -472,6 +499,25 @@ QWidget#centralWidget, QWidget#tabPage, QScrollArea, QWidget#scrollContent {
 }
 QLabel, QCheckBox {
     background-color: transparent;
+}
+QLabel#chartNotice {
+    background-color: #fff8c5;
+    border: 1px solid #d4a72c;
+    border-radius: 8px;
+    padding: 8px 12px;
+    color: #7d4e00;
+    font-size: 12px;
+}
+QPushButton#noticeJumpBtn {
+    background-color: #ffffff;
+    border: 1px solid #d4a72c;
+    border-radius: 6px;
+    padding: 5px 10px;
+    color: #7d4e00;
+    font-size: 12px;
+}
+QPushButton#noticeJumpBtn:hover {
+    background-color: #fff8c5;
 }
 QCheckBox {
     spacing: 7px;
@@ -1029,7 +1075,7 @@ class MainWindow(QMainWindow):
         top_v.addWidget(self.verdict_badge, 0, Qt.AlignRight | Qt.AlignVCenter)
         vlay.addLayout(top_v)
 
-        self.verdict_desc_lbl = QLabel("拖入 50 / 60 fps 视频后，程序将自动执行全片数据包扫描、关键帧周期检验、miniGOP 解耦与动态片段像素抽检。")
+        self.verdict_desc_lbl = QLabel("拖入 50 / 59.94 / 60 fps 视频后，程序将自动执行全片数据包扫描、关键帧周期检验、miniGOP 解耦与动态片段像素抽检。")
         self.verdict_desc_lbl.setWordWrap(True)
         vlay.addWidget(self.verdict_desc_lbl)
 
@@ -1114,12 +1160,31 @@ class MainWindow(QMainWindow):
         self.r_chart = RScoresChart()
         self.fft_chart = SpectrumChart()
         self.tl_chart = TimelineChart()
-        grid.addWidget(self.mod_chart, 0, 0)
-        grid.addWidget(self.r_chart, 0, 1)
-        grid.addWidget(self.fft_chart, 1, 0)
-        grid.addWidget(self.tl_chart, 1, 1)
-        grid.setRowStretch(0, 1)
+        # Shown when none of the four charts can support the verdict, so the user
+        # is not left staring at four "not applicable" panels.
+        self.chart_notice = QLabel("")
+        self.chart_notice.setWordWrap(True)
+        self.chart_notice.setVisible(False)
+        self.chart_notice.setObjectName("chartNotice")
+        self.chart_notice.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+        # Rich text so the jump can live inline as a link; a separate button row
+        # kept collapsing the label to zero height inside this grid.
+        self.chart_notice.setTextFormat(Qt.RichText)
+        self.chart_notice.setOpenExternalLinks(False)
+        self.chart_notice.linkActivated.connect(self._on_notice_link)
+        self.chart_notice.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.notice_row = self.chart_notice
+        self.notice_row.setVisible(False)
+        grid.addWidget(self.notice_row, 0, 0, 1, 2)
+        grid.addWidget(self.mod_chart, 1, 0)
+        grid.addWidget(self.r_chart, 1, 1)
+        grid.addWidget(self.fft_chart, 2, 0)
+        grid.addWidget(self.tl_chart, 2, 1)
         grid.setRowStretch(1, 1)
+        grid.setRowStretch(2, 1)
+        # The notice wraps to 2-3 lines; give the row a floor so the grid cannot
+        # squeeze it to a single clipped line.
+        self.chart_notice.setMinimumHeight(56)
         scroll.setWidget(scroll_content)
         ct_lay.addWidget(scroll, 1)
         self.tabs.addTab(tab_charts, "图表总览")
@@ -1150,6 +1215,12 @@ class MainWindow(QMainWindow):
         self.scene_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.scene_table.itemSelectionChanged.connect(self._on_scene_selected)
         slay.addWidget(self.scene_table, 1)
+
+        # Per-scene cadence evidence lives here, next to the table it explains:
+        # the verdict's "N 段锁定 X Hz" claim comes from these two probes.
+        self.scene_chart = SceneEvidenceChart()
+        self.scene_chart.setMinimumHeight(190)
+        slay.addWidget(self.scene_chart, 0)
 
         gop_box = QFrame()
         gop_box.setObjectName("gopBox")
@@ -1239,8 +1310,10 @@ class MainWindow(QMainWindow):
         self.meta_dup_lbl.setText("<200B小包: -")
 
         self.mod_chart.set_data([], "关键帧周期分布", "", chi2=0.0)
-        self.r_chart.set_data({}, 0.04)
+        self.r_chart.set_data({}, 0.0)
         self.fft_chart.set_data([], [], 60.0, 0, 0.0)
+        self.scene_chart.set_data([], [], [], [])
+        self.notice_row.setVisible(False)
         self.tl_chart.set_data([], [], "")
 
         self.scene_table.setRowCount(0)
@@ -1467,19 +1540,28 @@ class MainWindow(QMainWindow):
         self.meta_dup_lbl.setText(f"<{res.dup_pkt_thresh}B小包={res.tiny_dup_pct:.1f}%")
 
         self._refresh_mod_chart()
-        self.r_chart.set_data(res.r_scores, res.r_random_baseline)
+        r_usable = bool(getattr(res, "r_scores_usable", True)) and bool(res.r_scores)
+        self.r_chart.set_data(
+            res.r_scores,
+            res.r_random_baseline,
+            valid=r_usable,
+            note="固定 GOP 占主导\n非固定切点不足 30 个\n相位统计不适用",
+        )
         fft_target_hz = res.suspected_source_fps
         self.fft_chart.set_data(
             res.pkt_fft_freqs, res.pkt_fft_amps, res.fps_nom,
             res.mini_gop,
             res.pkt_fft_snr.get(fft_target_hz, 0.0) if fft_target_hz else 0.0,
             fft_target_hz,
+            getattr(res, "pkt_fft_nyquist_aggregate", False),
         )
         tl_sub = (
             f"干净{round(res.win_active_pct)}%·混合{round(res.win_mixed_pct)}%·重度{round(res.win_heavy_dup_pct)}%"
         )
         self.tl_chart.set_data(res.win_times_min, res.win_dup_pct, tl_sub, thresh_bytes=res.hold_pkt_thresh)
 
+        self._refresh_chart_notice()
+        self._refresh_scene_chart()
         self._refresh_scene_table()
         self._refresh_report()
 
@@ -1492,7 +1574,136 @@ class MainWindow(QMainWindow):
         counts = (res.kf_mod_non_gop if use_ng else res.kf_mod).get(m, [])
         chi2 = (res.kf_chi2_non_gop if use_ng else res.kf_chi2).get(m, 0.0)
         tag = "非固定GOP切点" if use_ng else "全部关键帧"
-        self.mod_chart.set_data(counts, f"关键帧 mod {m} 分布（{tag}）", f"χ² = {chi2:.1f}", chi2=chi2)
+        sub = f"χ² = {chi2:.1f}"
+        if sum(counts) < 30:
+            sub += f" · 仅 {sum(counts)} 个样本，统计不足"
+        self.mod_chart.set_data(counts, f"关键帧 mod {m} 分布（{tag}）", sub, chi2=chi2)
+
+    def _refresh_scene_chart(self) -> None:
+        """Feed the per-scene cadence chart from the same maths the verdict uses.
+
+        The verdict claims "N 段锁定 X Hz，对相邻探针的选择性 M×"; those two
+        numbers must be visible somewhere or the claim cannot be checked.
+        """
+        res = self.current_result
+        if not res or not res.scenes:
+            self.scene_chart.set_data([], [], [], [])
+            return
+        src = res.suspected_source_fps or 25.0
+        # Neighbour probe: the nearest candidate the verdict compares against.
+        if abs(src - 24.0) < 0.5:
+            rival, src_field, rival_field = 25.0, "24", "25"
+        elif abs(src - 30.0) < 0.5:
+            rival, src_field, rival_field = 25.0, "30", "25"
+        else:
+            rival, src_field, rival_field = 24.0, "25", "24"
+
+        labels, src_vals, rival_vals, hits = [], [], [], []
+        # The chart must apply the SAME exclusions as the verdict, otherwise a
+        # native file whose source probe sits on a GOP harmonic would show as
+        # "5/6 scenes hit" and read like interpolation.
+        harmonic = analyzer._gop_harmonic_index(src, res.fps_nom, res.mini_gop)
+        harm_step = res.fps_nom / res.mini_gop if res.mini_gop >= 2 else 0.0
+        # The fundamental (fps/miniGOP) is often below the lowest probe in
+        # pkt_fft_snr (5 Hz), so look for an exact match first and fall back to
+        # the nearest lower probe; a missing value must not become "0.00x".
+        lower_hz, lower = 0.0, 0.0
+        if harm_step:
+            exact = [k for k in res.pkt_fft_snr if abs(k - harm_step) < 0.05]
+            if exact:
+                lower_hz = exact[0]
+            else:
+                below = [k for k in res.pkt_fft_snr if k <= harm_step]
+                if below:
+                    lower_hz = max(below)
+            if lower_hz:
+                lower = res.pkt_fft_snr.get(lower_hz, 0.0)
+        pkt_ratio = res.pkt_fft_snr.get(src, 0.0) / lower if lower > 0 else 0.0
+        harmonic_veto = bool(harmonic) and (pkt_ratio < 2.0 if lower > 0 else True)
+
+        for s in res.scenes:
+            mm, ss = divmod(int(s.start_sec), 60)
+            labels.append(f"{mm:02d}:{ss:02d}")
+            sv = max(
+                getattr(s, f"fft_sharp_{src_field}", 0.0),
+                getattr(s, f"fft_hf_{src_field}", 0.0),
+            )
+            rv = max(
+                getattr(s, f"fft_sharp_{rival_field}", 0.0),
+                getattr(s, f"fft_hf_{rival_field}", 0.0),
+                getattr(s, "fft_sharp_30", 0.0) if src_field == "25" else 0.0,
+            )
+            src_vals.append(sv)
+            rival_vals.append(rv)
+            hits.append((not harmonic_veto) and sv >= 3.5 and sv >= rv * 1.8)
+        if harmonic_veto:
+            if lower > 0:
+                self.scene_chart.veto_note = (
+                    f"{src:g} Hz 是 miniGOP={res.mini_gop} 的第 {harmonic} 次谐波，"
+                    f"且包频谱仅为 {lower_hz:g} Hz 的 {pkt_ratio:.2f}×（<2×），按编码器周期排除"
+                )
+            else:
+                # Fundamental below the lowest probed bin: state the harmonic
+                # fact alone instead of inventing a 0.00x ratio.
+                self.scene_chart.veto_note = (
+                    f"{src:g} Hz 是 miniGOP={res.mini_gop} 的第 {harmonic} 次谐波"
+                    f"（基频 {harm_step:g} Hz 低于包频谱最低探针），按编码器周期排除"
+                )
+        else:
+            self.scene_chart.veto_note = ""
+        self.scene_chart.set_data(labels, src_vals, rival_vals, hits, src_hz=src, rival_hz=rival)
+
+    def _refresh_chart_notice(self) -> None:
+        """Warn when none of the four charts can support the verdict.
+
+        A fixed-GOP file with almost no non-GOP cuts, plus a Nyquist-only packet
+        probe and a clean timeline, leaves all four panels "not applicable".
+        Without this line the user sees four empty charts and no explanation of
+        where the conclusion actually came from.
+        """
+        res = self.current_result
+        if not res:
+            self.notice_row.setVisible(False)
+            return
+        mod_counts = (res.kf_mod_non_gop if res.fixed_gop_intervals else res.kf_mod).get(
+            _best_mod_view(res), []
+        )
+        mod_ok = sum(mod_counts) >= 30
+        r_ok = bool(getattr(res, "r_scores_usable", True)) and bool(res.r_scores)
+        target = res.suspected_source_fps
+        fft_ok = bool(target) and not (
+            abs(target - res.fps_nom / 2.0) <= 0.05
+            or analyzer._gop_harmonic_index(target, res.fps_nom, res.mini_gop)
+        )
+        tl_ok = res.win_heavy_dup_pct >= 10.0 or res.win_mixed_pct >= 10.0
+
+        unusable = [name for name, ok in (
+            ("关键帧周期", mod_ok), ("相位集中度 R", r_ok),
+            ("数据包 FFT", fft_ok), ("极小包时间轴", tl_ok),
+        ) if not ok]
+        if len(unusable) < 4:
+            self.notice_row.setVisible(False)
+            return
+
+        has_pixels = bool(res.scenes)
+        self.chart_notice.setText(
+            "⚠ 本页四张图表对本片均不提供判定依据："
+            "关键帧非固定切点不足 30 个（无法做周期检验）、固定 GOP 使相位统计失效、"
+            "数据包 FFT 的源频率探针落在 Nyquist bin 或 GOP 谐波上（读数不可用）、包筛查未见单侧聚集。"
+            + (
+                "当前结论来自<a href='scenes' style='color:#d29922;'>“抽样场景详情”页</a>："
+                "其中的“抽样场景像素证据”图（源帧率探针与相邻探针的 SNR 对比）"
+                "与下方表格的逐段锐度周期、帧间运动量。"
+                if has_pixels else
+                "当前为快速分析，未解码像素；请切换到“深度分析”获取像素证据。"
+            )
+        )
+        self.notice_row.setVisible(True)
+
+    def _on_notice_link(self, target: str) -> None:
+        """Jump to the tab the notice points at."""
+        if target == "scenes":
+            self.tabs.setCurrentIndex(1)
 
     def _apply_scene_headers(self, hz: float) -> None:
         headers = _scene_headers(hz)
@@ -1518,11 +1729,11 @@ class MainWindow(QMainWindow):
                 f"{mm:02d}:{ss:02d}",
                 f"{s.dup_lt_005}/{s.n_frames - 1}",
                 f"{s.pkt_ratio:.2f}x",
-                f"{s.mae_ratio:.3f}",
-                f"{s.lap_diff_ratio:.3f}",
-                f"{s.lin_res_ratio:.3f}",
+                format_ratio(s.mae_ratio),
+                format_ratio(s.lap_diff_ratio),
+                format_ratio(s.lin_res_ratio),
                 f"{fft_mae:.2f}x",
-                f"{s.sharp_ratio:.3f}",
+                format_ratio(s.sharp_ratio),
                 f"{fft_sharp:.2f}x",
                 f"{fft_hf:.2f}x",
             ]
@@ -1569,13 +1780,16 @@ class MainWindow(QMainWindow):
         if not txt:
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出 Markdown 报告", f"hfr_report_{self._export_stem()}.md", "Markdown (*.md)"
+            self, "导出 Markdown 报告",
+            self._export_default_path(f"hfr_report_{self._export_stem()}.md"),
+            "Markdown (*.md)",
         )
         if path:
             if not path.lower().endswith((".md", ".markdown")):
                 path += ".md"
             with open(path, "w", encoding="utf-8") as f:
                 f.write(txt)
+            self._remember_export_path(path)
             self.status_lbl.setText(f"已导出：{os.path.basename(path)}")
 
     def _export_stem(self) -> str:
@@ -1595,6 +1809,31 @@ class MainWindow(QMainWindow):
 
     def _html_export_name(self) -> str:
         return f"hfr_report_{self._export_stem()}.html"
+
+    def _last_export_dir(self) -> str:
+        """Directory used the last time a report/chart was exported.
+
+        Returns an empty string when nothing was exported yet or the remembered
+        folder has since disappeared (e.g. an unplugged drive), so the dialog
+        falls back to the platform default instead of a dead path.
+        """
+        saved = str(self.settings.value("last_export_dir", "") or "").strip()
+        return saved if saved and os.path.isdir(saved) else ""
+
+    def _export_default_path(self, filename: str) -> str:
+        """Full default path for an export dialog, reusing the last directory."""
+        folder = self._last_export_dir()
+        return os.path.join(folder, filename) if folder else filename
+
+    def _remember_export_path(self, path: str) -> None:
+        """Persist the directory of a successful export for the next dialog."""
+        folder = os.path.dirname(os.path.abspath(path))
+        if not folder or not os.path.isdir(folder):
+            return
+        if folder == self._last_export_dir():
+            return
+        self.settings.setValue("last_export_dir", folder)
+        self.settings.sync()
 
     def _widget_png(self, widget, scale: float = 2.0) -> bytes:
         """Render a widget to PNG bytes at high DPI without writing a temporary file."""
@@ -1625,6 +1864,7 @@ class MainWindow(QMainWindow):
             ("源帧率相位集中度 R", self.r_chart),
             ("数据包大小 FFT 频谱", self.fft_chart),
             ("全片 2s 窗口单侧极小包聚集", self.tl_chart),
+            ("抽样场景像素证据", self.scene_chart),
         ]
         payloads = []
         for caption, chart in chart_specs:
@@ -1653,7 +1893,9 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "请先完成分析，再导出 HTML 报告。")
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出 HTML 报告", self._html_export_name(), "HTML 网页 (*.html)"
+            self, "导出 HTML 报告",
+            self._export_default_path(self._html_export_name()),
+            "HTML 网页 (*.html)",
         )
         if not path:
             return
@@ -1666,11 +1908,12 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, "错误", f"HTML 报告保存失败：{exc}")
             return
+        self._remember_export_path(path)
         self.status_lbl.setText(f"已导出 HTML：{os.path.basename(path)}")
 
     def render_chart_image(self, scale: float = 3.0) -> QImage | None:
-        """Compose the four overview charts into a single image."""
-        charts = (self.mod_chart, self.r_chart, self.fft_chart, self.tl_chart)
+        """Compose the overview charts into a single image."""
+        charts = (self.mod_chart, self.r_chart, self.fft_chart, self.tl_chart, self.scene_chart)
         if not self.current_result or not all(c.width() > 0 and c.height() > 0 for c in charts):
             return None
 
@@ -1684,7 +1927,8 @@ class MainWindow(QMainWindow):
         verdict_h = self.verdict_card.height()
         content_w = max(grid_w, verdict_w)
         logical_w = pad * 2 + content_w
-        logical_h = pad * 2 + header_h + verdict_h + gap + chh * 2 + gap
+        n_rows = (len(charts) + 1) // 2
+        logical_h = pad * 2 + header_h + verdict_h + gap + chh * n_rows + gap * (n_rows - 1)
 
         img = QImage(int(logical_w * scale), int(logical_h * scale), QImage.Format_ARGB32)
         bg = QColor("#0d1117" if self.current_theme == "dark" else "#f6f8fa")
@@ -1750,11 +1994,14 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "请先完成分析，再导出 PNG。")
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出 PNG 图表", self._chart_export_name(), "PNG 图片 (*.png)"
+            self, "导出 PNG 图表",
+            self._export_default_path(self._chart_export_name()),
+            "PNG 图片 (*.png)",
         )
         if not path:
             return
         if img.save(path, "PNG"):
+            self._remember_export_path(path)
             self.status_lbl.setText(f"已导出 PNG：{os.path.basename(path)}")
         else:
             QMessageBox.warning(self, "错误", "图表保存失败，请检查目标路径是否可写。")

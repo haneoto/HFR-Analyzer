@@ -16,6 +16,7 @@ import subprocess
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Callable, Optional
 
 import numpy as np
@@ -23,7 +24,14 @@ import numpy as np
 # Prevent console windows from flashing on Windows when spawning ffmpeg/ffprobe
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
+# Display/key values for candidate source rates.  NTSC rates are rational:
+# 24000/1001, 30000/1001 and 60000/1001.  Phase maths uses the exact fractions
+# below so a 59.94 output does not drift against its own candidate grid.
+NTSC_24 = 24000 / 1001
+NTSC_30 = 30000 / 1001
+NTSC_60 = 60000 / 1001
 CANDIDATE_FPS = [23.976, 24.0, 24.975, 25.0, 25.025, 29.97, 30.0, 50.0, 59.94, 60.0]
+_EXACT_CANDIDATE_HZ = {23.976: NTSC_24, 29.97: NTSC_30, 59.94: NTSC_60}
 # Physical HEVC Main 10 skip-frame packet floor sits at ~80-180 B regardless of bitrate
 DUP_PKT_BYTES = 200
 # Duplicate pictures can also be carried by a cheap forward-referenced B frame a little
@@ -67,6 +75,73 @@ def parse_frac(val: str) -> float:
     return float(val)
 
 
+def _rate_fraction(val: str) -> Optional[Fraction]:
+    """Parse an ffprobe rational frame rate without throwing away 1001."""
+    if not val or val in ("0/0", "N/A"):
+        return None
+    try:
+        if "/" in val:
+            a, b = val.split("/", 1)
+            rate = Fraction(int(a), int(b))
+        else:
+            rate = Fraction(val).limit_denominator(1000000)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return rate if rate > 0 else None
+
+
+def frame_indices_from_pts(pts, fps_rate: float) -> np.ndarray:
+    """Map presentation timestamps to frame indices with the exact rational rate.
+
+    ``round(pts * 59.94)`` drifts from the real 60000/1001 grid and collides at
+    frame 500001 (~2h19m).  Callers should pass ``60000 / 1001`` for NTSC.
+    """
+    return np.rint(np.asarray(pts, dtype=np.float64) * float(fps_rate)).astype(np.int64)
+
+
+def _candidate_hz(display_rate: float) -> float:
+    """Return the exact frequency behind a rounded candidate-rate key."""
+    return _EXACT_CANDIDATE_HZ.get(display_rate, display_rate)
+
+
+def _is_ntsc_60(fps: float) -> bool:
+    """True for the 59.94 (60000/1001) output family."""
+    return abs(fps - 59.94) < 0.02
+
+
+def _scene_fft_probe_hz(fps: float) -> tuple[float, float, float]:
+    """Source-rate probes (24/25/30 slots) for the scene pixel FFT.
+
+    59.94 output uses 23.976 / 25 / 29.97: probing 30.0 Hz would exceed the
+    29.97 Hz Nyquist limit and fft_snr() would silently return zero.
+    """
+    if _is_ntsc_60(fps):
+        return NTSC_24, 25.0, NTSC_30
+    return 24.0, 25.0, 30.0
+
+
+def _gop_harmonic_index(hz: float, fps: float, mini_gop: int) -> int:
+    """Which miniGOP harmonic hz sits on (0 = not a harmonic).
+
+    Packet-size periodicity comes from the encoder B-pyramid, whose spectrum
+    peaks at ``fps / miniGOP`` and its multiples.  A source-rate probe landing
+    on one of those bins carries no independent evidence, so callers must
+    report it as a GOP harmonic instead of an "independent peak".
+    """
+    if mini_gop < 2 or fps <= 0 or hz <= 0:
+        return 0
+    step = fps / float(mini_gop)
+    if step <= 0:
+        return 0
+    # Tolerance is half a harmonic step capped at 0.6 Hz: wide enough for the
+    # rounded 24/25/29.97 probe labels, narrow enough to keep neighbours apart.
+    tol = min(0.6, step * 0.5)
+    k = int(round(hz / step))
+    if k < 1:
+        return 0
+    return k if abs(hz - k * step) <= tol else 0
+
+
 def chi_square_uniform(counts: list[int]) -> float:
     total = sum(counts)
     k = len(counts)
@@ -76,9 +151,56 @@ def chi_square_uniform(counts: list[int]) -> float:
     return sum((c - exp) ** 2 / exp for c in counts)
 
 
+def _is_nyquist(hz: float, fs: float) -> bool:
+    """True when hz sits on the Nyquist bin of a fs-sampled spectrum.
+
+    At 50 fps the 25 Hz probe *is* the Nyquist bin.  That bin is a single real
+    value equal to |sum((-1)^n x[n])|: it aggregates every odd/even alternation
+    in the signal instead of isolating a narrow band, so a high value there is
+    not evidence of a 25 Hz periodic peak.
+    """
+    return fs > 0 and abs(hz - fs / 2.0) <= 0.05
+
+
+def _nyquist_is_broadband_aggregate(sig: np.ndarray, fs: float, shoulder_ratio: float = 4.0) -> bool:
+    """Distinguish a real narrow peak at Nyquist from a broadband odd/even term.
+
+    The Nyquist bin itself cannot tell the two apart, but its immediate
+    neighbour can.  A genuine 25 Hz periodicity lifts the bin just below Nyquist
+    into a clear shoulder; a pure odd/even alternation leaves it at the floor.
+
+    Measured on real samples:
+      * narrow peak  (25 Hz strongest bin, rising slope): neighbour = 13.3x floor
+      * broadband    (25 Hz only rank 12, flat tail)    : neighbour =  1.04x floor
+
+    Returns True when the neighbour stays near the background, i.e. the Nyquist
+    value is an aggregate rather than the tip of a narrow peak.
+    """
+    s = np.asarray(sig, dtype=np.float64)
+    if len(s) < 64 or fs <= 0:
+        return False
+    sp = np.abs(np.fft.rfft(s - np.mean(s)))
+    fq = np.fft.rfftfreq(len(s), d=1.0 / fs)
+    if len(sp) < 8:
+        return False
+    nyq = fs / 2.0
+    df = float(fq[1] - fq[0]) if len(fq) > 1 else 0.0
+    band = (fq > nyq * 0.85) & (fq < nyq - 4.0 * df)
+    bg = float(np.median(sp[band])) if np.any(band) else float(np.median(sp))
+    if bg <= 0:
+        return False
+    # The bin immediately below Nyquist is the decisive one: a narrow peak always
+    # leaves a shoulder there, a broadband aggregate does not.
+    shoulder = float(sp[-2])
+    return shoulder < bg * shoulder_ratio
+
+
 def fft_snr(sig: np.ndarray, fs: float, target_hz: float) -> float:
     """Compute local FFT SNR around target_hz (handles Nyquist bin properly)."""
-    if len(sig) < 16 or target_hz <= 0 or target_hz > fs / 2.0 + 1e-6:
+    # The Nyquist band below is +-0.05 Hz wide.  A rounded display rate (59.94)
+    # is 6e-5 Hz below the exact 60000/1001 Nyquist, so allow the same tolerance
+    # here or the exact NTSC_30 probe (29.97003 Hz) silently returns zero.
+    if len(sig) < 16 or target_hz <= 0 or target_hz > fs / 2.0 + 0.05:
         return 0.0
     s = np.asarray(sig, dtype=np.float64)
     s = s - np.mean(s)
@@ -110,14 +232,43 @@ def _step_phase_scores(pts: np.ndarray) -> dict[float, float]:
     A cut on a fixed low-fps grid may have its absolute phase reset between
     segments.  Differencing consecutive cut timestamps removes that absolute
     phase: intervals that stay on the same grid remain concentrated.
+
+    A perfectly regular interval (e.g. a fixed encoder GOP) makes this score
+    exactly 1.0 for every candidate frequency; callers must gate with
+    ``_step_phase_usable`` before treating it as evidence.
     """
     dt = np.diff(np.asarray(pts, dtype=np.float64))
     if len(dt) == 0:
         return {fps_c: 0.0 for fps_c in CANDIDATE_FPS}
     return {
-        fps_c: float(abs(np.mean(np.exp(2j * np.pi * fps_c * dt))))
+        fps_c: float(abs(np.mean(np.exp(2j * np.pi * _candidate_hz(fps_c) * dt))))
         for fps_c in CANDIDATE_FPS
     }
+
+
+def _step_phase_usable(pts: np.ndarray) -> bool:
+    """True when consecutive cut intervals vary enough for R_step to be meaningful."""
+    dt = np.diff(np.asarray(pts, dtype=np.float64))
+    if len(dt) < 3:
+        return False
+    if float(np.std(dt)) <= 0.01:
+        return False
+    return len(np.unique(np.round(dt, 3))) >= 3
+
+
+def _detect_fixed_gops(kf_diffs: np.ndarray) -> list[int]:
+    """Dominant repeated keyframe intervals (encoder GOP), any frame length.
+
+    Not limited to multiples of 24/25/30: a regular 45-frame GOP is still an
+    encoder period and must not feed keyframe phase statistics.
+    """
+    if len(kf_diffs) == 0:
+        return []
+    gop_counts = Counter(int(d) for d in kf_diffs)
+    return sorted(
+        k for k, v in gop_counts.items()
+        if k > 0 and v >= max(15, int(len(kf_diffs) * 0.08))
+    )
 
 
 def _kf25_chain_rate(kf_frames: np.ndarray) -> float:
@@ -174,13 +325,20 @@ class SceneResult:
     fft_hf_30: float
     fft_mae_30: float
     gop_breakdown: list[tuple[int, float, float, float]] = field(default_factory=list)  # (off, med_KB, med_hf, med_sh)
-    hold_kind: str = ""  # "", "even" or "odd": parity of frames that hold the previous picture
+    # "", "even"/"odd" (2-frame parity hold) or "pulldown" (repeating 5-frame 2:3 hold cadence)
+    hold_kind: str = ""
+    # Per output-frame-residue hold evidence for a 23.976/24 -> 59.94/60 2:3 pulldown:
+    # zero rate of diff < HOLD_PIX_MAE and median diff for each residue mod 5.
+    mod5_zero_rates: list[float] = field(default_factory=list)
+    mod5_med_mae: list[float] = field(default_factory=list)
 
     def fft_at(self, hz: float) -> tuple[float, float, float]:
         """Return (MAE, sharpness, HF-energy) FFT SNR at the diagnosed source rate."""
-        if abs(hz - 24.0) < 0.01:
+        # 23.976 / 29.97 share the storage slots of 24 / 30; probes are chosen
+        # per output rate so 59.94 measures 29.97 at its Nyquist instead of 30.0.
+        if abs(hz - 24.0) < 0.02 or abs(hz - 23.976) < 0.02:
             return self.fft_mae_24, self.fft_sharp_24, self.fft_hf_24
-        if abs(hz - 30.0) < 0.01:
+        if abs(hz - 30.0) < 0.02 or abs(hz - 29.97) < 0.02:
             return self.fft_mae_30, self.fft_sharp_30, self.fft_hf_30
         return self.fft_mae_25, self.fft_sharp_25, self.fft_hf_25
 
@@ -240,6 +398,12 @@ class AnalysisResult:
     # Phase-reset-robust cadence evidence (see helpers above)
     r_step_scores: dict[float, float] = field(default_factory=dict)
     kf25_chain_rate: float = 0.0
+    # True when the Nyquist bin is a broadband odd/even aggregate rather than a
+    # narrow peak (only meaningful for 50 fps, where the 25 Hz probe is Nyquist).
+    pkt_fft_nyquist_aggregate: bool = False
+    # R / chi-square cut-point evidence is only meaningful with >=30 non-GOP cuts.
+    # Fixed-GOP keyframes are never used as a fallback: their period aliases NTSC grids.
+    r_scores_usable: bool = True
 
     # Verdict
     suspected_source_fps: float = 0.0
@@ -256,9 +420,34 @@ class AnalysisResult:
 
 
 def _detect_mini_gop(pkts_decode: list[tuple[float, float, int, bool]], fps_nom: float) -> int:
-    """Estimate miniGOP B-pyramid size from decode-order PTS jumps right after a keyframe."""
+    """Estimate miniGOP B-pyramid size from the reorder depth inside a GOP.
+
+    The old heuristic looked only at the PTS jump right after a keyframe.  That
+    breaks on encoders that put a short B frame first (observed: jumps of 1/3/5
+    frames for a real B-pyramid of 4), reporting miniGOP=0 and disabling every
+    GOP-harmonic correction downstream.
+
+    A more robust signal is the maximum presentation reordering distance
+    ``max(pts_index - dts_index)`` over a GOP: it equals the pyramid depth
+    regardless of the order the packets are interleaved in.
+    """
     if not pkts_decode:
         return 0
+
+    # Primary: presentation reordering depth (pts - dts, in frames).
+    depths = []
+    for pts, dts, _size, _key in pkts_decode[:4000]:
+        if dts is None:
+            continue
+        d = int(round((pts - dts) * fps_nom))
+        if 0 <= d <= 16:
+            depths.append(d)
+    if depths:
+        depth = max(depths)
+        if depth in (2, 3, 4, 6, 8, 12, 16):
+            return depth
+
+    # Fallback: original keyframe-adjacent PTS jump heuristic.
     kf_indices = [i for i, p in enumerate(pkts_decode) if p[3]]
     jumps = []
     for ki in kf_indices[:25]:
@@ -398,7 +587,136 @@ def _scene_hold_kind(s: SceneResult) -> str:
     )
     if odd_hold:
         return "odd"
+
+    # 23.976/24 -> 59.94/60 2:3 pulldown repeats frames on a 5-frame cycle, so the
+    # held frames land on both parities.  Accept it only when some mod-5 residues
+    # are near-identical (holds) while the remaining residues carry real motion.
+    zero5 = getattr(s, "mod5_zero_rates", []) or []
+    med5 = getattr(s, "mod5_med_mae", []) or []
+    if len(zero5) == 5 and len(med5) == 5:
+        held = [r for r in range(5) if zero5[r] >= 0.60 and med5[r] < HOLD_PIX_MAE]
+        moving = [r for r in range(5) if zero5[r] < 0.15 and med5[r] >= HOLD_PIX_ACTIVE_MAE]
+        if len(held) >= 2 and len(moving) >= 1 and len(held) + len(moving) == 5:
+            return "pulldown"
     return ""
+
+
+def _clean_pixel_evidence(
+    scenes: list,
+    pure_scenes: list,
+    mae_sym: bool,
+    min_pure: int = 3,
+) -> bool:
+    """True when deep pixel sampling is consistent with native motion.
+
+    Used when the keyframe-phase evidence is unavailable (fixed-GOP dominated
+    file).  The pixel sample must cover at least 60% of the scenes as pure
+    active motion with symmetric even/odd MAE; callers still handle holds and
+    active low-difference scenes before calling this.
+    """
+    if not scenes:
+        return False
+    need = max(min_pure, math.ceil(len(scenes) * 0.6))
+    return len(pure_scenes) >= need and bool(mae_sym)
+
+
+def _pixels_contradict_interp(
+    scenes: list,
+    pure_scenes: list,
+    avg_dup_pct: float,
+    med_mae_25: float,
+    sharp_hits: int,
+) -> bool:
+    """True when decoded pixels show NO interpolation signature at all.
+
+    A keyframe grid locked to a low source rate only proves the material was
+    *edited* on that timeline -- e.g. a 59.94 fps stream cut in a 29.97 fps
+    project, or interlaced BD deinterlaced to 59.94p.  Those are native content
+    on a low-rate grid, not interpolated frames.
+
+    Interpolation leaves at least one of these traces:
+      * repeated frames (a duplicated source frame),
+      * a frame-difference rhythm at the source rate,
+      * a sharpness/QP pulse at the source rate.
+    With none of them the pixel evidence actively contradicts ``interp``, and
+    the honest verdict is "needs review" rather than "interpolated".
+    """
+    if not scenes or not pure_scenes:
+        # Without clean active scenes there is nothing to clear the file with.
+        return False
+    return (
+        avg_dup_pct < 5.0
+        and med_mae_25 < 2.0
+        and sharp_hits == 0
+    )
+
+
+def _sharpness_cadence(
+    scenes: list,
+    hz: float = 25.0,
+    min_scenes: int = 2,
+    fps: float = 0.0,
+    mini_gop: int = 0,
+    packet_harmonic_ratio: float = 0.0,
+) -> tuple[int, float, float]:
+    """Count scenes whose sharpness/HF energy is locked to ``hz``.
+
+    Interpolation leaves a sharpness/QP signature at the *source* rate even when
+    the frame-difference (MAE) sequence looks perfectly symmetric: the synthesised
+    frame is always slightly softer than the real ones, so |Laplacian| energy
+    oscillates at the source rate.  A scene counts only when the peak is
+    *selective* -- clearly above both the 24 Hz neighbour and the other probe --
+    so ordinary motion or a GOP harmonic cannot pass.
+
+    When ``fps`` / ``mini_gop`` are supplied and ``hz`` lands on a miniGOP
+    harmonic, the cadence is rejected *unless* the packet spectrum shows the
+    probe far above its lower harmonic sibling.  A native 50 fps encode with
+    miniGOP=4 has a 12.5 Hz step, so 25 Hz is its 2nd harmonic and the pulse is
+    usually just QP allocation (measured: 25 Hz / 12.5 Hz = 0.22x on a native
+    sample).  A real 25->50 interpolation adds energy on top of that harmonic
+    (measured: 9.7x), which is what ``packet_harmonic_ratio`` lets through.
+
+    Returns (qualifying_scene_count, median_snr, median_selectivity).
+    """
+    if fps > 0 and mini_gop >= 2 and _gop_harmonic_index(hz, fps, mini_gop):
+        # Only override the harmonic explanation when the probe clearly exceeds
+        # the harmonic family it belongs to.
+        if packet_harmonic_ratio < 2.0:
+            return 0, 0.0, 0.0
+    hits = 0
+    snrs: list[float] = []
+    sels: list[float] = []
+    for s in scenes:
+        snr = max(s.fft_hf_25, s.fft_sharp_25)
+        if snr < 3.5:
+            continue
+        # 25 Hz must beat the 24 Hz probe and the 30 Hz probe (0.0 at 50 fps).
+        neighbour = max(s.fft_hf_24, s.fft_sharp_24, s.fft_hf_30, s.fft_sharp_30)
+        if snr < neighbour * 1.8:
+            continue
+        hits += 1
+        snrs.append(snr)
+        sels.append(snr / max(neighbour, 1e-9))
+    if hits < min_scenes:
+        return hits, 0.0, 0.0
+    return hits, float(np.median(snrs)), float(np.median(sels))
+
+
+def format_ratio(value: float, digits: int = 3, cap: float = 9999.0) -> str:
+    """Format an even/odd ratio for tables and reports.
+
+    When one side is a true hold its median MAE is ~0, so the raw quotient is
+    either enormous or meaningless.  Small values keep ``digits`` decimals so the
+    0.85-1.15 symmetry band stays readable; large values collapse to whole
+    numbers so the magnitude survives (726 and 126 must not both read as "big").
+    """
+    if value != value or value in (float("inf"), float("-inf")):  # NaN / inf
+        return f"≥{cap:g}"
+    if value >= cap:
+        return f"≥{cap:g}"
+    if value >= 10.0:
+        return f"{value:.0f}"
+    return f"{value:.{digits}f}"
 
 
 def _select_sample_starts(
@@ -537,6 +855,13 @@ def _analyze_scene_pixels(
     valid_d = diff < 20.0
     if not np.any(valid_d):
         valid_d = np.ones_like(diff, dtype=bool)
+    mod5_zero_rates: list[float] = []
+    mod5_med_mae: list[float] = []
+    for r in range(5):
+        mk = d_idx % 5 == r
+        mod5_zero_rates.append(float(np.mean(diff[mk] < HOLD_PIX_MAE)) if np.any(mk) else 0.0)
+        mv = mk & valid_d
+        mod5_med_mae.append(float(np.median(diff[mv])) if np.any(mv) else 0.0)
     d_ev = diff[(d_idx % 2 == 0) & valid_d]
     d_od = diff[(d_idx % 2 == 1) & valid_d]
     ld_ev = lap_diff[(d_idx % 2 == 0) & valid_d]
@@ -555,16 +880,18 @@ def _analyze_scene_pixels(
     hf_od = float(np.median(hf[fidx % 2 == 1])) if np.any(fidx % 2 == 1) else 0.0
 
     # miniGOP offset breakdown (relative to most recent keyframe)
-    gop_m = mini_gop if mini_gop in (2, 4, 8) else 8
+    # Use the detected miniGOP as-is (3, 4, 6, 8 ...).  Snapping an unusual value
+    # to 8 invents layers that do not exist and mislabels every offset.
+    gop_m = mini_gop if mini_gop >= 2 else 0
     last_kf = kf_f
     offs = []
     for i in range(n):
         if pflags[i]:
             last_kf = int(fidx[i])
-        offs.append((int(fidx[i]) - last_kf) % gop_m)
+        offs.append((int(fidx[i]) - last_kf) % gop_m if gop_m else 0)
     offs_arr = np.array(offs)
     gop_bd = []
-    for o in range(gop_m):
+    for o in range(max(gop_m, 1)):
         mk = offs_arr == o
         if np.any(mk):
             gop_bd.append((
@@ -582,6 +909,20 @@ def _analyze_scene_pixels(
     lr_od_m = float(np.median(l_od)) if len(l_od) else 0.0
 
     diff_clip = np.clip(diff, 0.0, 15.0)
+    # Probe NTSC source rates on NTSC outputs: 30.0 Hz is above the 59.94
+    # Nyquist limit (29.97 Hz), so the old probe returned zero for every scene.
+    hz_24, hz_25, hz_30 = _scene_fft_probe_hz(fps_nom)
+    # At 59.94 fps the 29.97 Hz probe *is* the Nyquist bin, which aggregates every
+    # odd/even alternation instead of isolating a band.  Its reading is therefore
+    # not a usable cadence measurement and is zeroed out, exactly like the packet
+    # FFT Nyquist handling.
+    if _is_nyquist(hz_30, fps_nom):
+        hz_30 = 0.0
+    # Even/odd ratios divide by the opposite side.  When that side is a true hold
+    # (median ~0) the raw quotient explodes to 1e9+, which is meaningless in a
+    # report and unreadable in a table.  Cap the denominator at a small physical
+    # floor so a perfect hold reads as a large finite ratio instead.
+    _RATIO_FLOOR = 1e-2
     return SceneResult(
         start_sec=f0 / fps_nom,
         frame_start=int(f0),
@@ -593,29 +934,31 @@ def _analyze_scene_pixels(
         zero_odd_rate=zero_odd_rate,
         med_pkt_even=sz_ev,
         med_pkt_odd=sz_od,
-        pkt_ratio=sz_ev / (sz_od + 1.0),
+        pkt_ratio=sz_ev / max(sz_od, 1.0),
         mae_med=float(np.median(diff)),
         mae_even=mae_ev_m,
         mae_odd=mae_od_m,
-        mae_ratio=mae_ev_m / (mae_od_m + 1e-9),
-        lap_diff_ratio=ld_ev_m / (ld_od_m + 1e-9),
-        lin_res_ratio=lr_ev_m / (lr_od_m + 1e-9),
+        mae_ratio=mae_ev_m / max(mae_od_m, _RATIO_FLOOR),
+        lap_diff_ratio=ld_ev_m / max(ld_od_m, _RATIO_FLOOR),
+        lin_res_ratio=lr_ev_m / max(lr_od_m, _RATIO_FLOOR),
         sharp_even=sh_ev,
         sharp_odd=sh_od,
-        sharp_ratio=sh_ev / (sh_od + 1e-9),
+        sharp_ratio=sh_ev / max(sh_od, _RATIO_FLOOR),
         hf_even=hf_ev,
         hf_odd=hf_od,
-        hf_ratio=hf_ev / (hf_od + 1e-9),
-        fft_sharp_25=fft_snr(sharp, fps_nom, 25.0),
-        fft_hf_25=fft_snr(hf, fps_nom, 25.0),
-        fft_mae_25=fft_snr(diff_clip, fps_nom, 25.0),
-        fft_sharp_24=fft_snr(sharp, fps_nom, 24.0),
-        fft_hf_24=fft_snr(hf, fps_nom, 24.0),
-        fft_mae_24=fft_snr(diff_clip, fps_nom, 24.0),
-        fft_sharp_30=fft_snr(sharp, fps_nom, 30.0),
-        fft_hf_30=fft_snr(hf, fps_nom, 30.0),
-        fft_mae_30=fft_snr(diff_clip, fps_nom, 30.0),
+        hf_ratio=hf_ev / max(hf_od, _RATIO_FLOOR),
+        fft_sharp_25=fft_snr(sharp, fps_nom, hz_25),
+        fft_hf_25=fft_snr(hf, fps_nom, hz_25),
+        fft_mae_25=fft_snr(diff_clip, fps_nom, hz_25),
+        fft_sharp_24=fft_snr(sharp, fps_nom, hz_24),
+        fft_hf_24=fft_snr(hf, fps_nom, hz_24),
+        fft_mae_24=fft_snr(diff_clip, fps_nom, hz_24),
+        fft_sharp_30=fft_snr(sharp, fps_nom, hz_30),
+        fft_hf_30=fft_snr(hf, fps_nom, hz_30),
+        fft_mae_30=fft_snr(diff_clip, fps_nom, hz_30),
         gop_breakdown=gop_bd,
+        mod5_zero_rates=mod5_zero_rates,
+        mod5_med_mae=mod5_med_mae,
     )
 
 
@@ -623,28 +966,29 @@ def _decide_verdict(res: AnalysisResult) -> None:
     fps = res.fps_nom
     res.suspected_source_fps = 0.0
     r25 = res.r_scores.get(25.0, 0.0)
+    r24976 = res.r_scores.get(23.976, 0.0)
+    r24_only = res.r_scores.get(24.0, 0.0)
+    r2997 = res.r_scores.get(29.97, 0.0)
+    r30_only = res.r_scores.get(30.0, 0.0)
     r25_step = res.r_step_scores.get(25.0, 0.0)
     chain25 = res.kf25_chain_rate
-    r24 = max(res.r_scores.get(24.0, 0.0), res.r_scores.get(23.976, 0.0))
-    r30 = max(res.r_scores.get(30.0, 0.0), res.r_scores.get(29.97, 0.0))
+    r24 = max(r24_only, r24976)
+    r30 = max(r30_only, r2997)
     chi12 = res.kf_chi2_non_gop.get(12, res.kf_chi2.get(12, 0.0))
     chi5 = res.kf_chi2_non_gop.get(5, res.kf_chi2.get(5, 0.0))
     chi2 = res.kf_chi2_non_gop.get(2, res.kf_chi2.get(2, 0.0))
     pkt25 = res.pkt_fft_snr.get(25.0, 0.0)
     pkt24 = res.pkt_fft_snr.get(24.0, 0.0)
-    # 25->60 with per-segment phase reset: the global circular mean R(25) can
-    # be diluted below 0.45 even though the 12-frame residue chain stays
-    # locked.  Require both phase-robust signals plus enough cut intervals so
-    # short/random native-60 videos cannot pass by chance.
-    phase_reset_25 = _has_phase_reset_locked_25(res.non_gop_keyframes, r25_step, chain25)
-    locked_25 = (r25 > 0.45 and chi12 > 150) or phase_reset_25
+    # R / chi-square only count when there are enough non-fixed-GOP cut points.
+    # An empty r_scores (no usable cuts) must never be interpreted as "not locked".
+    cuts_ok = bool(getattr(res, "r_scores_usable", True)) and res.non_gop_keyframes >= 30
 
     # Non-HFR check
     if fps < 40.0:
         res.verdict_code = "non_hfr"
         res.verdict_title = f"常规帧率（{fps:.2f} fps，非高帧率）"
         res.verdict_confidence = "高"
-        res.verdict_explanation = f"该视频标称帧率为 {fps:.3f} fps，不属于 50/60 fps 高帧率视频。"
+        res.verdict_explanation = f"该视频标称帧率为 {fps:.3f} fps，不属于 50 / 59.94 / 60 fps 高帧率视频。"
         return
 
     # Helper stats from sampled active scenes (use robust majority/median to resist single flash/strobe shots)
@@ -668,37 +1012,158 @@ def _decide_verdict(res: AnalysisResult) -> None:
     n_hold = len(hold_scenes)
     odd_hold = sum(1 for s in hold_scenes if s.hold_kind == "odd")
     even_hold = sum(1 for s in hold_scenes if s.hold_kind == "even")
+    pulldown_hold = sum(1 for s in hold_scenes if s.hold_kind == "pulldown")
     px_confirmed = n_hold > 0
 
-    # Case 1: 60fps family
+    # Case 1: 60 fps family (60.000 and 59.94 = 60000/1001)
     if fps >= 57.0:
-        if locked_25:
+        out = f"{fps:g}"
+        ntsc_out = _is_ntsc_60(fps)
+
+        # Decoded pixel holds are direct evidence and do not depend on the encoder's
+        # keyframe layout (fixed GOP / phase resets / NTSC rates).
+        parity_holds = odd_hold + even_hold
+        if px_confirmed:
+            if pulldown_hold > parity_holds:
+                src = 23.976 if ntsc_out else 24.0
+            elif parity_holds > pulldown_hold:
+                src = 29.97 if ntsc_out else 30.0
+            else:
+                src = 0.0
+            res.suspected_source_fps = src
+            res.verdict_code = "dup"
+            bits = []
+            if parity_holds:
+                bits.append(f"奇偶交替保持 {parity_holds} 段（奇位 {odd_hold} / 偶位 {even_hold}）")
+            if pulldown_hold:
+                bits.append(f"2:3 下拉保持 {pulldown_hold} 段（mod 5 保持槽位）")
+            res.verdict_title = (
+                f"非原生 {out} fps：像素抽检确认重复帧"
+                + (f"（源特征约 {src:g} fps）" if src else "")
+            )
+            res.verdict_confidence = "高" if n_hold >= 2 else "中–高"
+            res.verdict_explanation = (
+                f"深度分析解码的 {len(res.scenes)} 段中有 {n_hold} 段出现保持："
+                + "；".join(bits)
+                + f"。保持帧与前帧的 MAE 中位数 <{HOLD_PIX_MAE:g}，其余帧仍明显运动；"
+                "这是直接像素证据，不依赖关键帧网格。"
+                f" 抽样段低差异帧平均占比 {avg_dup_pct:.1f}%。"
+            )
+            res.verdict_caveat = (
+                "保持类型按输出帧索引的周期位置判定；若编码中保持相位在片段间翻转，"
+                "全局相位指标可能被稀释，应以逐段像素证据为准。"
+            )
+            return
+
+        phase_reset_25 = False
+        grid_25 = grid_24 = grid_30 = False
+        source24, source30 = 24.0, 30.0
+        if cuts_ok:
+            if ntsc_out:
+                # At 59.94 only 23.976->59.94 (2.5x) and 29.97->59.94 (2x) land
+                # on exact integer-frame grids.  R is still computed in the time
+                # domain (non-GOP cut PTS), so it remains valid for 25/24/30 ->
+                # 59.94 too; do NOT reuse 60.000's mod 12 / mod 5 / mod 2 gates.
+                phase_reset_25 = res.non_gop_keyframes >= 40 and r25_step >= 0.55
+                grid_25 = r25 > 0.45 or phase_reset_25
+                if r24976 > 0.45 or r24_only > 0.45:
+                    grid_24 = True
+                    source24 = 23.976 if r24976 >= r24_only else 24.0
+                if r2997 > 0.70 or r30_only > 0.70:
+                    grid_30 = True
+                    source30 = 29.97 if r2997 >= r30_only else 30.0
+            else:
+                # 25->60 with per-segment phase reset: the global circular mean R(25)
+                # can be diluted below 0.45 while the 12-frame residue chain stays
+                # locked.  Require both phase-robust signals plus enough cut intervals.
+                phase_reset_25 = _has_phase_reset_locked_25(res.non_gop_keyframes, r25_step, chain25)
+                grid_25 = (r25 > 0.45 and chi12 > 150) or phase_reset_25
+                grid_24 = r24 > 0.45 and chi5 > 120
+                source24 = 24.0 if r24_only >= r24976 else 23.976
+                grid_30 = r30 > 0.70 and chi2 > 120
+                source30 = 30.0 if r30_only >= r2997 else 29.97
+
+        if grid_25:
             is_dup = avg_dup_pct > 25.0
             res.suspected_source_fps = 25.0
+            # The cut grid only proves the timeline, not that frames were made.
+            # If decoded pixels show no interpolation trace at all, say so.
+            sharp_hits_25 = _sharpness_cadence(
+                res.scenes, fps=fps, mini_gop=res.mini_gop,
+            )[0] if res.scenes else 0
+            pixels_say_native = _pixels_contradict_interp(
+                res.scenes, pure_scenes, avg_dup_pct, med_mae_25, sharp_hits_25
+            )
+            if pixels_say_native and not is_dup:
+                res.verdict_code = "uncertain"
+                res.verdict_title = f"切点锁死 25 fps 网格，但像素无补帧特征（{out} fps，需人工复核）"
+                res.verdict_confidence = "中"
+                res.verdict_explanation = (
+                    f"关键帧切点锁定在 25 fps 网格（R(25)={r25:.4f}，切点 {res.non_gop_keyframes} 个），"
+                    f"但深度分析 {len(res.scenes)} 段像素未见任何补帧痕迹："
+                    f"低差异重复帧平均 {avg_dup_pct:.1f}%，MAE 的 25 Hz SNR 中位数 {med_mae_25:.2f}x，锐度无 25 Hz 周期。"
+                    "这更像“59.94/60 fps 素材在 25 fps 时间线上剪辑导出”，而非真正的补帧；"
+                    "切点网格只反映剪辑时间线，不能单独证明画面是插出来的。"
+                )
+                res.verdict_caveat = (
+                    "若为极高质量 AI 补帧且几乎无痕迹，纯统计方法无法排除；"
+                    "建议人工抽查高速运动段落的物体边缘是否有拖影或果冻伪影。"
+                )
+                return
             res.verdict_code = "dup" if is_dup else "interp"
             res.verdict_title = (
-                "非原生 60 fps：25 fps 重复帧拉升至 60 fps"
+                f"非原生 {out} fps：25 fps 重复帧拉升至 {out} fps"
                 if is_dup
-                else "非原生 60 fps：25 fps 插帧（补帧）至 60 fps"
+                else f"非原生 {out} fps：25 fps 插帧（补帧）至 {out} fps"
             )
-            res.verdict_confidence = "极高" if (r25 > 0.6 and chi12 > 300) else "高"
-            m12 = res.kf_mod_non_gop.get(12, res.kf_mod.get(12, []))
-            top_slots = sorted(range(12), key=lambda i: m12[i], reverse=True)[:5] if len(m12) == 12 else []
-            top_pct = 100.0 * sum(m12[i] for i in top_slots) / max(1, sum(m12)) if m12 else 0.0
-            if phase_reset_25 and not (r25 > 0.45 and chi12 > 150):
-                parts = [
-                    f"关键帧全局相位被分段重置稀释：R(25 fps)={r25:.4f} 未达单相位阈值，"
-                    f"但相邻关键帧间隔的 25 Hz 相位集中度 R_step(25)={r25_step:.4f}（随机基线 ≈ {res.r_random_baseline:.3f}），"
-                    f"{chain25 * 100:.1f}% 的相邻关键帧间隔符合 25→60 fps 的 12 帧余数链（随机期望约 75.0%），"
-                    f"全片 mod 12 卡方 χ²={chi12:.1f}，主槽位集中度 {top_pct:.1f}%。"
-                    "这些特征符合按阶段重置相位的 25→60 fps 节奏（60/25 = 2.4）。"
-                ]
+            parts = []
+            if ntsc_out:
+                res.verdict_confidence = "高" if (r25 > 0.6 or phase_reset_25) else "中–高"
+                if phase_reset_25 and r25 <= 0.45:
+                    parts.append(
+                        f"非固定 GOP 切点按时间相位检验：R(25)={r25:.4f} 被分段重置稀释，"
+                        f"但相邻切点间隔的 25 Hz 相位集中度 R_step(25)={r25_step:.4f}（≥0.55，切点 {res.non_gop_keyframes} 个）。"
+                        f"59.94/25={fps / 25.0:.4f} 不是 2.4 的 12 帧整数周期，不使用 mod 12 / 余数链门槛。"
+                    )
+                else:
+                    parts.append(
+                        f"非固定 GOP 切点按时间相位锁定在 25 Hz（R(25)={r25:.4f}，随机基线 ≈ {res.r_random_baseline:.3f}，切点 {res.non_gop_keyframes} 个）。"
+                        f"59.94/25={fps / 25.0:.4f} 不是 2.4 的 12 帧整数周期，故不套用 60.000 的 mod 12 χ² 门槛。"
+                    )
             else:
-                parts = [
-                    f"全片关键帧高度锁定在 25→60 fps 的 12 帧周期（60/25 = 2.4），mod 12 卡方 χ² = {chi12:.1f}，R(25 fps) = {r25:.4f}（随机基线 ≈ {res.r_random_baseline:.3f}），主槽位集中度 {top_pct:.1f}%。"
-                ]
+                res.verdict_confidence = "极高" if (r25 > 0.6 and chi12 > 300) else "高"
+                m12 = res.kf_mod_non_gop.get(12, res.kf_mod.get(12, []))
+                top_slots = sorted(range(12), key=lambda i: m12[i], reverse=True)[:5] if len(m12) == 12 else []
+                top_pct = 100.0 * sum(m12[i] for i in top_slots) / max(1, sum(m12)) if m12 else 0.0
+                if phase_reset_25 and not (r25 > 0.45 and chi12 > 150):
+                    parts.append(
+                        f"关键帧全局相位被分段重置稀释：R(25 fps)={r25:.4f} 未达单相位阈值，"
+                        f"但相邻关键帧间隔的 25 Hz 相位集中度 R_step(25)={r25_step:.4f}（随机基线 ≈ {res.r_random_baseline:.3f}），"
+                        f"{chain25 * 100:.1f}% 的相邻关键帧间隔符合 25→60 fps 的 12 帧余数链（随机期望约 75.0%），"
+                        f"全片 mod 12 卡方 χ²={chi12:.1f}，主槽位集中度 {top_pct:.1f}%。"
+                        "这些特征符合按阶段重置相位的 25→60 fps 节奏（60/25 = 2.4）。"
+                    )
+                    # A 25 -> 60 cadence normally locks one parity, so a uniform
+                    # mod 2 here looks contradictory unless the phase reset is
+                    # spelled out.
+                    if chi2 < 10.0:
+                        parts.append(
+                            f"注意：本片 mod 2 分布接近均匀（χ²={chi2:.1f}），这是相位在片段间翻转的"
+                            "预期结果，不能据此否定 25→60 补帧——判断依据是余数链与 R_step，而非奇偶位锁定。"
+                        )
+                else:
+                    parts.append(
+                        f"全片关键帧高度锁定在 25→60 fps 的 12 帧周期（60/25 = 2.4），mod 12 卡方 χ² = {chi12:.1f}，R(25 fps) = {r25:.4f}（随机基线 ≈ {res.r_random_baseline:.3f}），主槽位集中度 {top_pct:.1f}%。"
+                    )
             if pkt25 > 3.5:
-                parts.append(f"数据包大小 FFT 在非 GOP 频率 25.00 Hz 存在独立尖峰（SNR = {pkt25:.2f}x）。")
+                harm25 = _gop_harmonic_index(25.0, fps, res.mini_gop)
+                if harm25:
+                    parts.append(
+                        f"数据包大小 FFT 的 25.00 Hz 峰（SNR = {pkt25:.2f}x）与 miniGOP={res.mini_gop} 的"
+                        f"第 {harm25} 次谐波重合，属编码器周期，不作为独立源帧率证据。"
+                    )
+                else:
+                    parts.append(f"数据包大小 FFT 在非 GOP 频率 25.00 Hz 存在独立尖峰（SNR = {pkt25:.2f}x）。")
             if res.scenes:
                 parts.append(
                     f"抽样 {len(res.scenes)} 段场景平均极低差异重复帧占比 {avg_dup_pct:.1f}%，最高像素 25 Hz SNR = {max_px_25:.2f}x。"
@@ -706,41 +1171,247 @@ def _decide_verdict(res: AnalysisResult) -> None:
             res.verdict_explanation = " ".join(parts)
             return
 
-        if r24 > 0.45 and chi5 > 120:
-            res.suspected_source_fps = 24.0
-            res.verdict_code = "dup" if avg_dup_pct > 25.0 else "interp"
+        if grid_24:
+            res.suspected_source_fps = source24
+            is_dup = avg_dup_pct > 25.0
+            # _sharpness_cadence probes the stored 25 Hz fields, so it cannot
+            # speak for a 24 fps cadence; pass 0 and let the MAE/dup tests decide.
+            if not is_dup and _pixels_contradict_interp(
+                res.scenes, pure_scenes, avg_dup_pct,
+                float(np.median([s.fft_mae_24 for s in pure_scenes])) if pure_scenes else 0.0,
+                0,
+            ):
+                res.verdict_code = "uncertain"
+                res.verdict_title = f"切点锁死 {source24:g} fps 网格，但像素无补帧特征（{out} fps，需人工复核）"
+                res.verdict_confidence = "中"
+                res.verdict_explanation = (
+                    f"关键帧切点锁定在 {source24:g} fps 网格（R={max(r24976, r24_only):.4f}，切点 {res.non_gop_keyframes} 个），"
+                    f"但深度分析 {len(res.scenes)} 段像素未见补帧痕迹：低差异重复帧平均 {avg_dup_pct:.1f}%，"
+                    f"MAE 的 {source24:g} Hz SNR 与锐度周期均未达标。"
+                    "更可能是高帧率素材在该帧率时间线上剪辑导出，切点网格只反映剪辑时间线。"
+                )
+                res.verdict_caveat = (
+                    "若为极高质量 AI 补帧且几乎无痕迹，纯统计方法无法排除；建议人工抽查高运动段边缘。"
+                )
+                return
+            res.verdict_code = "dup" if is_dup else "interp"
             res.verdict_title = (
-                "非原生 60 fps：24 fps（2:3 下拉/重复帧）拉升至 60 fps"
-                if avg_dup_pct > 25.0
-                else "非原生 60 fps：24 fps 插帧（补帧）至 60 fps"
+                f"非原生 {out} fps：{source24:g} fps（2:3 下拉/重复帧）拉升至 {out} fps"
+                if is_dup
+                else f"非原生 {out} fps：{source24:g} fps 插帧（补帧）至 {out} fps"
             )
-            res.verdict_confidence = "高"
+            if ntsc_out:
+                rv = max(r24976, r24_only)
+                res.verdict_confidence = "高" if rv > 0.6 else "中–高"
+                exact_grid = abs(source24 - 23.976) < 0.02
+                if exact_grid:
+                    grid_note = (
+                        f"非固定 GOP 切点按时间相位锁定在 23.976 Hz（R={rv:.4f}，随机基线 ≈ {res.r_random_baseline:.3f}，切点 {res.non_gop_keyframes} 个）；"
+                        f"23.976→59.94 = 2.5×，mod 5 χ² = {chi5:.1f} 为整数帧网格佐证。"
+                    )
+                else:
+                    grid_note = (
+                        f"非固定 GOP 切点按时间相位锁定在 24 Hz（R={rv:.4f}，随机基线 ≈ {res.r_random_baseline:.3f}，切点 {res.non_gop_keyframes} 个）；"
+                        f"59.94/24={fps / 24.0:.4f}，不是 2.5× 的整数帧网格，故只按时间相位判定，不套用 mod 5 χ² 门槛。"
+                    )
+                pkt = res.pkt_fft_snr.get(23.976 if exact_grid else 24.0, 0.0)
+                res.verdict_explanation = grid_note + f" 数据包 {source24:g} Hz FFT SNR = {pkt:.2f}x。"
+            else:
+                res.verdict_confidence = "高"
+                res.verdict_explanation = (
+                    f"关键帧周期锁定在 24→60 fps（60/24 = 2.5），mod 5 卡方 χ² = {chi5:.1f}，R(24 fps) = {r24:.4f}，数据包 24 Hz FFT SNR = {pkt24:.2f}x。"
+                )
+            return
+
+        if grid_30:
+            res.suspected_source_fps = source30
+            is_dup = avg_dup_pct > 35.0
+            # 29.97 -> 59.94 is a 2x cadence; if it were interpolation or frame
+            # doubling the pixels would show a 29.97 Hz rhythm or repeated frames.
+            # A 59.94 stream merely *edited* on a 29.97 timeline shows neither.
+            if not is_dup and _pixels_contradict_interp(
+                res.scenes, pure_scenes, avg_dup_pct,
+                float(np.median([s.fft_mae_30 for s in pure_scenes])) if pure_scenes else 0.0,
+                0,
+            ):
+                res.verdict_code = "uncertain"
+                res.verdict_title = f"切点锁死 {source30:g} fps 网格，但像素无补帧特征（{out} fps，需人工复核）"
+                res.verdict_confidence = "中"
+                res.verdict_explanation = (
+                    f"关键帧切点锁定在 {source30:g} fps 网格（R={max(r2997, r30_only):.4f}，"
+                    f"mod 2 χ²={chi2:.1f}，切点 {res.non_gop_keyframes} 个），"
+                    f"但深度分析 {len(res.scenes)} 段像素未见补帧痕迹：低差异重复帧平均 {avg_dup_pct:.1f}%，"
+                    f"MAE 的 {source30:g} Hz SNR 与锐度周期均未达标，帧间为连续运动而非 2× 重复。"
+                    "这更可能是 59.94 fps 素材在 29.97 fps 时间线上剪辑导出"
+                    "（或隔行源反交错后的 59.94p 重编码）——画面本身有 59.94 份不同时刻的内容，"
+                    "切点网格只反映剪辑时间线，不能证明画面是插出来的。"
+                )
+                res.verdict_caveat = (
+                    "若为极高质量 AI 补帧或运动补偿反交错，纯统计方法难以区分；"
+                    "建议对照原始片源确认是否为 29.97i，或人工抽查高运动段边缘。"
+                )
+                return
+            res.verdict_code = "dup" if is_dup else "interp"
+            res.verdict_title = (
+                f"非原生 {out} fps：{source30:g} fps 重复帧双倍输出"
+                if is_dup
+                else f"疑似非原生 {out} fps：{source30:g} fps 补帧至 {out} fps"
+            )
+            res.verdict_confidence = "中–高"
+            if ntsc_out:
+                rv = max(r2997, r30_only)
+                exact_grid = abs(source30 - 29.97) < 0.02
+                if exact_grid:
+                    grid_note = (
+                        f"非固定 GOP 切点按时间相位锁定在 29.97 Hz（R={rv:.4f}，切点 {res.non_gop_keyframes} 个，随机基线 ≈ {res.r_random_baseline:.3f}）；"
+                        f"29.97→59.94 = 2×，mod 2 χ² = {chi2:.1f} 为整数帧网格佐证。"
+                    )
+                else:
+                    grid_note = (
+                        f"非固定 GOP 切点按时间相位锁定在 30 Hz（R={rv:.4f}，切点 {res.non_gop_keyframes} 个，随机基线 ≈ {res.r_random_baseline:.3f}）；"
+                        f"59.94/30={fps / 30.0:.4f}，不是严格 2× 的整数帧网格，故只按时间相位判定，不套用 mod 2 门槛。"
+                    )
+                res.verdict_explanation = (
+                    grid_note
+                    + " 注意：若素材本身是 59.94 fps 但在 30 fps 时间线上剪辑，也可能出现偶数切点，请结合动态段像素分析复核。"
+                )
+            else:
+                res.verdict_explanation = (
+                    f"关键帧锁定在 30 fps 网格（mod 2 χ² = {chi2:.1f}，R(30 fps) = {r30:.4f}）。"
+                    "注意：若素材本身是 60 fps 但在 30 fps 时间线上剪辑，也会出现偶数切点，请结合动态段像素分析复核。"
+                )
+            return
+
+        # Active scenes with many near-identical frames are pixel evidence too, even when
+        # the spacing is irregular (e.g. 25 -> 59.94 is not an integer-frame grid).
+        active_dup_scenes = [
+            s for s in res.scenes
+            if s.mae_med >= HOLD_PIX_ACTIVE_MAE
+            and s.dup_lt_005 >= max(3, int(0.20 * (s.n_frames - 1)))
+        ]
+        if active_dup_scenes:
+            dup_pcts = [100.0 * s.dup_lt_005 / max(1, s.n_frames - 1) for s in active_dup_scenes]
+            res.verdict_code = "uncertain"
+            res.verdict_title = f"像素抽检发现大量低差异帧，但未确认补帧节奏（{out} fps，需人工复核）"
+            res.verdict_confidence = "中"
             res.verdict_explanation = (
-                f"关键帧周期锁定在 24→60 fps（60/24 = 2.5），mod 5 卡方 χ² = {chi5:.1f}，R(24 fps) = {r24:.4f}，数据包 24 Hz FFT SNR = {pkt24:.2f}x。"
+                f"抽样 {len(res.scenes)} 段中有 {len(active_dup_scenes)} 段运动场景出现大量低差异帧"
+                f"（平均 {float(np.mean(dup_pcts)):.1f}%、最高 {max(dup_pcts):.1f}%），"
+                "但奇偶交替 / 5 帧下拉的保持模式不完整，无法判定单一源帧率；"
+                "可能是混合节奏、相位翻转或编码平滑，建议逐帧复核。"
             )
             return
 
-        if r30 > 0.70 and chi2 > 120:
-            res.suspected_source_fps = 30.0
-            res.verdict_code = "dup" if avg_dup_pct > 35.0 else "interp"
-            res.verdict_title = (
-                "非原生 60 fps：30 fps 重复帧双倍输出"
-                if avg_dup_pct > 35.0
-                else "疑似非原生 60 fps：30 fps 补帧至 60 fps"
+        if not cuts_ok:
+            fixed_gops = getattr(res, "fixed_gop_intervals", []) or []
+            key_note = (
+                f"固定 GOP 间隔 {fixed_gops or '未识别'} 帧占绝对多数，非固定 GOP 切点仅 {res.non_gop_keyframes} 个（不足 30 个），"
+                "关键帧 R 与 χ² 周期检验无统计效力，未纳入判定；固定 GOP 的关键帧不再回退计入 R。"
             )
-            res.verdict_confidence = "中–高"
+            pkt_susp = res.win_heavy_dup_pct >= 10.0 or res.tiny_dup_pct >= 15.0
+            clean_px = _clean_pixel_evidence(res.scenes, pure_scenes, mae_sym)
+            if clean_px and not pkt_susp and not active_dup_scenes and not px_confirmed:
+                # Keyframe phase is unusable, but decoded pixels + packet screen are
+                # still evidence: clean active motion, symmetric MAE, no holds.
+                res.verdict_code = "native"
+                res.verdict_title = f"未发现明显补帧或重复帧特征，倾向原生 {out} fps（关键帧相位证据不足）"
+                res.verdict_confidence = "中–高"
+                res.verdict_explanation = (
+                    key_note
+                    + f" 深度分析抽检 {len(res.scenes)} 段像素：低差异重复帧平均 {avg_dup_pct:.1f}%，"
+                    f"MAE 偶/奇比 {format_ratio(min(mae_ratios))}–{format_ratio(max(mae_ratios))}，未见像素确认的交替或 2:3 下拉保持；"
+                    f"全片 2 秒窗口双侧包筛查重度单侧聚集 {res.win_heavy_dup_pct:.1f}%。综合像素与包筛查证据，倾向原生 {out} fps。"
+                )
+                res.verdict_caveat = (
+                    "关键帧周期证据不足（固定 GOP 占主导），本结论基于抽样像素与包筛查，"
+                    "不能完全排除局部补帧；可提高抽样段数或做全片逐帧复核。"
+                )
+                return
+            res.verdict_code = "uncertain"
+            res.verdict_title = f"未发现明显重复帧或补帧特征，但关键帧周期证据不足（{out} fps，待复核）"
+            res.verdict_confidence = "中" if res.scenes else "低"
+            res.verdict_explanation = key_note
+            if res.scenes:
+                res.verdict_explanation += (
+                    f" 抽检 {len(res.scenes)} 段像素：低差异重复帧平均 {avg_dup_pct:.1f}%，"
+                    + (
+                        f"MAE 偶/奇比 {format_ratio(min(mae_ratios))}–{format_ratio(max(mae_ratios))}，"
+                        if mae_ratios else ""
+                    )
+                    + "未见像素确认的交替或 2:3 下拉保持。"
+                )
+            else:
+                res.verdict_explanation += " 当前为快速分析，未解码像素，不能确认原生。"
+            res.verdict_caveat = (
+                "固定 GOP 占主导时，关键帧周期不能用于证明原生；结论只表示抽样范围内未发现直接重复帧证据，"
+                "不能排除平滑补帧。可提高抽样段数或全片逐帧复核。"
+            )
+            return
+
+        # A sample made almost entirely of near-identical frames (static CG, a
+        # still shot, a paused screen) cannot distinguish native from
+        # interpolated: with no motion there is nothing for the cadence tests to
+        # measure.  Reporting "native / high" from such a sample is a false
+        # positive, so require at least one genuinely active scene.
+        if res.scenes and not pure_scenes:
+            res.verdict_code = "uncertain"
+            res.verdict_title = f"抽样片段几乎全是静止画面，无法判断（{out} fps，建议提高抽样段数）"
+            res.verdict_confidence = "低"
             res.verdict_explanation = (
-                f"关键帧锁定在 30 fps 网格（mod 2 χ² = {chi2:.1f}，R(30 fps) = {r30:.4f}）。"
-                "注意：若素材本身是 60 fps 但在 30 fps 时间线上剪辑，也会出现偶数切点，请结合动态段像素分析复核。"
+                f"深度分析抽检 {len(res.scenes)} 段，{len(res.scenes)} 段的近零帧差比例均超过 2%"
+                f"（平均 {avg_dup_pct:.1f}%，最高 "
+                f"{max(100.0 * s.dup_lt_005 / max(1, s.n_frames - 1) for s in res.scenes):.1f}%），"
+                "这些片段缺乏帧间运动，无法测量补帧/重复帧节奏。"
+                f"关键帧相位也未锁定低帧率网格（R(24)={r24:.3f}，R(25)={r25:.3f}，R(30)={r30:.3f}）。"
+            )
+            res.verdict_caveat = (
+                "静止画面无法区分原生与插帧：插帧在无运动时与原生输出几乎一致。"
+                "请提高抽样段数，或手动挑选高运动片段复核。"
+            )
+            return
+
+        # Fast mode has no pixel evidence, so it can only clear a file when the
+        # keyframe phase is genuinely quiet.  A low-rate candidate that sits well
+        # above the random baseline (but below the 0.45 gate) is exactly the case
+        # where a green "native" verdict would be overreaching.
+        near_locked = [
+            (hz, val) for hz, val in (
+                ("24 fps", r24), ("25 fps", r25), ("30 fps", r30),
+            )
+            if val >= max(0.25, res.r_random_baseline * 2.2)
+        ]
+        if not res.scenes and near_locked:
+            top_hz, top_val = max(near_locked, key=lambda p: p[1])
+            res.verdict_code = "uncertain"
+            res.verdict_title = f"快速分析：{top_hz} 相位接近锁定，无法确认原生（请用深度分析）"
+            res.verdict_confidence = "低"
+            res.verdict_explanation = (
+                f"关键帧相位在 {top_hz} 达 R={top_val:.4f}，明显高于随机基线 {res.r_random_baseline:.3f}"
+                f"（约 {top_val / max(res.r_random_baseline, 1e-9):.1f} 倍），但未达到 0.45 的判定阈值；"
+                f"其余候选：R(24)={r24:.3f}、R(25)={r25:.3f}、R(30)={r30:.3f}。"
+                "快速分析仅扫描数据包与关键帧、未解码像素，既不能据此判补帧，也不能确认原生。"
+                "请切换到“深度分析”以像素证据复核。"
+            )
+            res.verdict_caveat = (
+                "相位接近阈值但未越过，属于灰区；该素材若含大量静止画面，"
+                "快速模式无法区分原生与插帧，必须靠深度分析的像素抽检。"
             )
             return
 
         res.verdict_code = "native"
-        res.verdict_title = "未发现明显全局补帧特征，符合原生 60 fps"
+        res.verdict_title = f"未发现明显全局补帧特征，符合原生 {out} fps"
         res.verdict_confidence = "高" if res.scenes else "中（建议开启深度像素分析）"
-        res.verdict_explanation = (
-            f"关键帧未锁定在 24 / 25 / 30 fps 网格上（R(24)={r24:.3f}，R(25)={r25:.3f}，R(30)={r30:.3f}，随机基线 ≈ {res.r_random_baseline:.3f}）。"
-        )
+        if ntsc_out:
+            res.verdict_explanation = (
+                f"非固定 GOP 切点 {res.non_gop_keyframes} 个的时间相位未锁定任何低帧率网格（"
+                f"R(23.976)={r24976:.3f}，R(24)={r24_only:.3f}，R(25)={r25:.3f}，"
+                f"R(29.97)={r2997:.3f}，R(30)={r30_only:.3f}；随机基线 ≈ {res.r_random_baseline:.3f}）。"
+                "59.94 输出按 60000/1001 的时间相位判定，不套用 60.000 的整数帧 mod χ² 门槛。"
+            )
+        else:
+            res.verdict_explanation = (
+                f"关键帧未锁定在 24 / 25 / 30 fps 网格上（R(24)={r24:.3f}，R(25)={r25:.3f}，R(30)={r30:.3f}，随机基线 ≈ {res.r_random_baseline:.3f}）。"
+            )
         res.verdict_caveat = "纯统计方法无法 100% 排除按镜头重置相位的高质量 AI 插帧，必要时可抽查高速运动边缘。"
         return
 
@@ -800,7 +1471,8 @@ def _decide_verdict(res: AnalysisResult) -> None:
                 res.verdict_explanation = (
                     f"混合构成估计（全片 2s 窗口双侧包筛查，段占比非逐帧）：原生高帧特征段 ≈{res.win_active_pct:.1f}%，25 fps 重复帧段 ≈{res.win_heavy_dup_pct:.1f}%，"
                     f"混合过渡段 ≈{res.win_mixed_pct:.1f}%，其他 ≈{res.win_other_pct:.1f}%。"
-                    f"筛除重复帧后的 {n_pure} 个纯动态场景中，{len(sym_scenes)}/{n_pure} 个呈现帧间运动量 MAE 偶/奇对称（{ratio_lo:.3f}–{ratio_hi:.3f}），"
+                    f"剔除近零帧差超过 2% 的场景后，剩 {n_pure} 个纯动态场景，其中 {len(sym_scenes)}/{n_pure} 个呈现帧间运动量 MAE 偶/奇对称"
+                    f"（{format_ratio(ratio_lo)}–{format_ratio(ratio_hi)}），"
                     f"MAE 的 25 Hz SNR 中位数 {med_mae_25:.2f}x{outlier_note}，符合原生 50 fps 特征。"
                     f"{hold_note}{phase_note}{gop_note}"
                 )
@@ -845,10 +1517,84 @@ def _decide_verdict(res: AnalysisResult) -> None:
             else:
                 res.verdict_code = "interp"
                 res.verdict_title = "疑似非原生 50 fps：25 fps 补帧至 50 fps"
-                res.verdict_confidence = "高" if (med_mae_25 >= 2.5 or pkt25 > 8.0) else "中"
+                # A 25 Hz packet peak on a GOP harmonic is encoder periodicity, not
+                # independent source-rate evidence, so it must not raise confidence.
+                pkt25_independent = pkt25 > 8.0 and not _gop_harmonic_index(25.0, fps, res.mini_gop)
+                res.verdict_confidence = "高" if (med_mae_25 >= 2.5 or pkt25_independent) else "中"
                 res.verdict_explanation = (
-                    f"关键帧锁定在 25 fps 奇偶网格（R(25)={r25:.4f}，mod 2 χ²={chi2:.1f}），数据包 25 Hz FFT SNR = {pkt25:.2f}x。{gop_note}"
+                    f"关键帧锁定在 25 fps 奇偶网格（R(25)={r25:.4f}，mod 2 χ²={chi2:.1f}），"
+                    f"数据包 25 Hz FFT SNR = {pkt25:.2f}x"
+                    + (
+                        f"（与 miniGOP={res.mini_gop} 谐波重合，不计为独立证据）。"
+                        if _gop_harmonic_index(25.0, fps, res.mini_gop)
+                        else "。"
+                    )
+                    + f"{gop_note}"
                 )
+            return
+
+        # Sharpness cadence: the signature that survives when a smooth 25->50
+        # interpolation leaves no holds and a symmetric MAE sequence.  A synthesised
+        # frame is slightly softer than a real one, so |Laplacian| energy pulses at
+        # the SOURCE rate (25 Hz), selectively above the 24 Hz neighbour.
+        # When 25 Hz is a miniGOP harmonic, compare it with the lower harmonic
+        # (fps/miniGOP) to tell "encoder QP period" apart from "interpolation on
+        # top of that period".
+        harm_step = fps / res.mini_gop if res.mini_gop >= 2 else 0.0
+        pkt_lower = res.pkt_fft_snr.get(round(harm_step, 3), 0.0) if harm_step else 0.0
+        if not pkt_lower and harm_step:
+            # Probe keys are rounded display rates; fall back to a near match.
+            for k, v in res.pkt_fft_snr.items():
+                if abs(k - harm_step) < 0.05:
+                    pkt_lower = v
+                    break
+        pkt_ratio = pkt25 / pkt_lower if pkt_lower > 0 else 0.0
+        sharp_hits, sharp_snr, sharp_sel = _sharpness_cadence(
+            res.scenes, fps=fps, mini_gop=res.mini_gop, packet_harmonic_ratio=pkt_ratio
+        )
+        if sharp_hits >= 2:
+            pkt25_independent = pkt25 > 8.0 and not _gop_harmonic_index(25.0, fps, res.mini_gop)
+            # Symmetric MAE plus no holds is expected for smooth interpolation; it
+            # must not veto the cadence, only lower how strongly we word it.
+            clean_mae = bool(pure_scenes and mae_sym)
+            res.suspected_source_fps = 25.0
+            res.verdict_code = "interp"
+            res.verdict_title = "疑似非原生 50 fps：25 fps 插帧（补帧）至 50 fps"
+            res.verdict_confidence = "高" if (sharp_hits >= 3 and (pkt25_independent or sharp_snr >= 4.5)) else "中–高"
+            parts = [
+                f"抽样 {len(res.scenes)} 段中有 {sharp_hits} 段的空间锐度/高频能量锁定在 25 Hz"
+                f"（SNR 中位数 {sharp_snr:.2f}x，对相邻 24 Hz 探针的选择性 {sharp_sel:.1f}×）"
+            ]
+            if clean_mae:
+                parts.append(
+                    f"帧间运动量 MAE 偶/奇对称（中位 SNR {med_mae_25:.2f}x）、无像素保持，"
+                    "符合平滑插帧而非重复帧：插帧会生成中间帧，因此不产生重复帧，但会留下源帧率的锐度周期"
+                )
+            if pkt25_independent:
+                parts.append(f"数据包 25 Hz FFT 在非 GOP 频率形成独立尖峰（SNR = {pkt25:.2f}x）")
+            if res.mini_gop >= 2:
+                step = fps / res.mini_gop
+                harm25 = _gop_harmonic_index(25.0, fps, res.mini_gop)
+                if harm25:
+                    # 25 Hz sits on a GOP harmonic (e.g. 50 fps + miniGOP=4 ->
+                    # 12.5 Hz step, 25 Hz is the 2nd harmonic).  The cadence only
+                    # survived because the packet spectrum put 25 Hz far above
+                    # that harmonic family; say exactly that instead of claiming
+                    # it is off-harmonic.
+                    parts.append(
+                        f"miniGOP={res.mini_gop} 的谐波间距为 {step:.2f} Hz，25 Hz 恰为第 {harm25} 次谐波；"
+                        f"但数据包频谱中 25 Hz 是低次谐波（{step:.2f} Hz）的 "
+                        f"{pkt_ratio:.1f}×，插帧能量叠加在编码器周期之上，故仍判为补帧而非纯编码器周期"
+                    )
+                else:
+                    parts.append(
+                        f"miniGOP={res.mini_gop} 的谐波间距为 {step:.2f} Hz，25 Hz 不落在其谐波上，排除编码器周期解释"
+                    )
+            res.verdict_explanation = "；".join(parts) + "。"
+            res.verdict_caveat = (
+                "锐度周期是插帧的间接证据：若素材本身在 25 fps 时间线上剪辑，或编码器对 25 Hz 有周期性 QP 分配，也可能出现类似谱峰；"
+                "建议抽查高运动段落的物体边缘是否有拖影或果冻伪影。"
+            )
             return
 
         # Fast mode never decodes pixels.  A weak-but-real packet suspicion below the
@@ -869,6 +1615,68 @@ def _decide_verdict(res: AnalysisResult) -> None:
                 "因此既不能据此判混合，也不能确认原生。请切换到“深度分析”并重新分析。"
             )
             res.verdict_caveat = "快速模式零解码，仅能筛查明显的包大小异常；未触发强报警不等于原生。"
+            return
+
+        if not cuts_ok:
+            fixed_gops = getattr(res, "fixed_gop_intervals", []) or []
+            key_note = (
+                f"固定 GOP 间隔 {fixed_gops or '未识别'} 帧占绝对多数，非固定 GOP 切点仅 {res.non_gop_keyframes} 个（不足 30 个），"
+                "关键帧 R 与 mod χ² 周期检验无统计效力，未纳入判定；固定 GOP 的关键帧不再回退计入 R。"
+            )
+            clean_px = _clean_pixel_evidence(res.scenes, pure_scenes, mae_sym)
+            if clean_px and not pkt_hold_signal and not px_confirmed:
+                res.verdict_code = "native"
+                res.verdict_title = "未发现明显补帧或重复帧特征，倾向原生 50 fps（关键帧相位证据不足）"
+                res.verdict_confidence = "中–高"
+                res.verdict_explanation = (
+                    key_note
+                    + f" 深度分析抽检 {len(res.scenes)} 段像素未见交替保持，低差异帧平均 {avg_dup_pct:.1f}%，"
+                    f"MAE 偶/奇比 {format_ratio(min(mae_ratios))}–{format_ratio(max(mae_ratios))}；"
+                    f"全片 2 秒窗口双侧包筛查重度单侧聚集 {res.win_heavy_dup_pct:.1f}%。综合像素与包筛查证据，倾向原生 50 fps。"
+                )
+                res.verdict_caveat = (
+                    "关键帧周期证据不足（固定 GOP 占主导），本结论基于抽样像素与包筛查，"
+                    "不能完全排除局部补帧；可提高抽样段数或做全片逐帧复核。"
+                )
+                return
+            res.verdict_code = "uncertain"
+            res.verdict_title = "未发现明确重复帧证据，但关键帧周期证据不足（50 fps，待复核）"
+            res.verdict_confidence = "中" if res.scenes else "低"
+            res.verdict_explanation = key_note + (
+                f" 抽检 {len(res.scenes)} 段像素未见交替保持，低差异帧平均 {avg_dup_pct:.1f}%。"
+                if res.scenes else " 快速分析未解码像素，不能确认原生。"
+            )
+            res.verdict_caveat = "固定 GOP 占主导时，关键帧周期不能用于证明原生；请结合逐帧像素检查复核。"
+            return
+
+        # Same static-sample guard as the 60 fps branch: a sample without any
+        # genuinely active scene cannot separate native from interpolated.
+        if res.scenes and not pure_scenes:
+            res.verdict_code = "uncertain"
+            res.verdict_title = "抽样片段几乎全是静止画面，无法判断（50 fps，建议提高抽样段数）"
+            res.verdict_confidence = "低"
+            res.verdict_explanation = (
+                f"深度分析抽检 {len(res.scenes)} 段，近零帧差比例均超过 2%"
+                f"（平均 {avg_dup_pct:.1f}%），这些片段缺乏帧间运动，无法测量补帧/重复帧节奏。"
+                f"关键帧也未锁定 25 fps 网格（mod 2 χ² = {chi2:.1f}，R(25 fps) = {r25:.4f}）。"
+            )
+            res.verdict_caveat = (
+                "静止画面无法区分原生与插帧：插帧在无运动时与原生输出几乎一致。"
+                "请提高抽样段数，或手动挑选高运动片段复核。"
+            )
+            return
+
+        # Fast-mode grey zone: 25 fps phase clearly above baseline but below gate.
+        if not res.scenes and r25 >= max(0.25, res.r_random_baseline * 2.2):
+            res.verdict_code = "uncertain"
+            res.verdict_title = "快速分析：25 fps 相位接近锁定，无法确认原生（请用深度分析）"
+            res.verdict_confidence = "低"
+            res.verdict_explanation = (
+                f"关键帧相位在 25 fps 达 R={r25:.4f}，明显高于随机基线 {res.r_random_baseline:.3f}"
+                f"（约 {r25 / max(res.r_random_baseline, 1e-9):.1f} 倍），但未达到 0.45 的判定阈值。"
+                "快速分析未解码像素，既不能据此判补帧，也不能确认原生；请切换到“深度分析”。"
+            )
+            res.verdict_caveat = "相位接近阈值但未越过，属于灰区，必须靠深度分析的像素抽检复核。"
             return
 
         res.verdict_code = "native"
@@ -940,7 +1748,8 @@ def analyze_video(
 
     r_fps_str = vs.get("r_frame_rate", "0/0")
     avg_fps_str = vs.get("avg_frame_rate", "0/0")
-    r_fps = parse_frac(r_fps_str)
+    r_fps_frac = _rate_fraction(r_fps_str)
+    r_fps = float(r_fps_frac) if r_fps_frac is not None else parse_frac(r_fps_str)
     avg_fps = parse_frac(avg_fps_str)
     duration = float(fmt.get("duration") or vs.get("duration") or 0.0)
     file_size_mb = float(fmt.get("size") or os.path.getsize(path)) / (1024.0 * 1024.0)
@@ -971,17 +1780,18 @@ def analyze_video(
             break
     is_cfr = bool(len(diffs) > 0 and (np.percentile(diffs, 99) - np.percentile(diffs, 1)) < 0.0025)
 
-    frames = np.round(pts_arr * fps_nom).astype(int)
+    # Frame indices must follow the container's exact rational rate.  Using the
+    # rounded 59.94 label instead of 60000/1001 drifts and merges indices after
+    # ~500k frames (~2h19m).
+    fps_for_frames = float(r_fps_frac) if (r_fps_frac is not None and 10.0 <= r_fps <= 150.0) else fps_nom
+    frames = frame_indices_from_pts(pts_arr, fps_for_frames)
     kf_frames = frames[kf_arr]
     kf_pts = pts_arr[kf_arr]
     kf_diffs = np.diff(kf_frames)
 
-    # Identify fixed-GOP intervals (e.g. 300f at 50fps, 250f, 540f, etc.)
-    gop_counts = Counter(int(d) for d in kf_diffs)
-    fixed_gops = sorted(
-        k for k, v in gop_counts.items()
-        if v >= max(15, int(len(kf_diffs) * 0.08)) and (k % 24 == 0 or k % 25 == 0 or k % 30 == 0)
-    )
+    # Identify fixed-GOP intervals (e.g. 300f at 50fps, 250f, 540f, etc.).
+    # Any dominant repeated interval counts, not only multiples of 24/25/30.
+    fixed_gops = _detect_fixed_gops(kf_diffs)
     fixed_gop_set = set(fixed_gops)
     non_gop_mask = np.array([True] + [int(d) not in fixed_gop_set for d in kf_diffs]) if len(kf_frames) else np.array([], dtype=bool)
     sc_frames = kf_frames[non_gop_mask] if len(kf_frames) else np.array([], dtype=int)
@@ -1004,12 +1814,20 @@ def analyze_video(
     sw = sum(1 for a, b in zip(m2_seq, m2_seq[1:]) if a != b)
     kf_m2_sw = sw / max(1, len(m2_seq) - 1)
 
-    pts_for_r = sc_pts if len(sc_pts) >= 30 else kf_pts
+    # Never fall back to all keyframes: a fixed GOP (e.g. 120 frames @ 59.94 =
+    # 2.002 s) sits almost exactly on 23.976 Hz / 29.97 Hz grids and would fake
+    # R ~ 1.0 for those candidates.  With too few non-GOP cuts, R is unusable.
+    r_usable = len(sc_pts) >= 30
+    pts_for_r = sc_pts if r_usable else np.array([], dtype=np.float64)
     r_scores = {
-        fps_c: float(np.abs(np.mean(np.exp(2j * np.pi * pts_for_r * fps_c)))) if len(pts_for_r) else 0.0
+        fps_c: float(np.abs(np.mean(np.exp(2j * np.pi * pts_for_r * _candidate_hz(fps_c)))))
         for fps_c in CANDIDATE_FPS
-    }
-    r_rand = 1.0 / math.sqrt(max(1, len(pts_for_r)))
+    } if r_usable else {}
+    r_rand = 1.0 / math.sqrt(len(sc_pts)) if r_usable else 0.0
+    # Constant spacing (regular GOP / regular cuts) gives R_step = 1.0 for every
+    # candidate, so it is only reported when the intervals actually vary.
+    r_step_usable = r_usable and _step_phase_usable(pts_for_r)
+    r_step_scores = _step_phase_scores(pts_for_r) if r_step_usable else {}
 
     # Time chunks for mod-12 stability
     chunk_step = 20000
@@ -1048,9 +1866,15 @@ def analyze_video(
         plot_a = [a / max_a for a in plot_a]
 
     pkt_fft_snr = {}
-    for ft in (5.0, 6.25, 7.5, 10.0, 12.0, 12.5, 15.0, 20.0, 22.5, 24.0, 25.0, 29.97, 30.0):
-        if ft <= fps_nom / 2.0 + 0.05:
+    for ft in (5.0, 6.25, 7.5, 10.0, 12.0, 12.5, 15.0, 20.0, 22.5, 23.976, 24.0, 25.0, 29.97, 30.0):
+        # Skip probes strictly above Nyquist (30.0 at 59.94 is not a real bin).
+        if ft <= fps_nom / 2.0 + 1e-6:
             pkt_fft_snr[ft] = fft_snr(mid_s, fps_nom, ft)
+
+    # At Nyquist the bin alone cannot distinguish a genuine narrow peak from a
+    # broadband odd/even term; the neighbouring bins can.  Record the verdict so
+    # the report does not throw away a real peak (or trust a fake one).
+    nyquist_aggregate = _nyquist_is_broadband_aggregate(mid_s, fps_nom)
 
     tiny_dup_pct = 100.0 * float(np.sum(size_arr < DUP_PKT_BYTES)) / max(1, n_total)
     tiny_600_pct = 100.0 * float(np.sum(size_arr < 600)) / max(1, n_total)
@@ -1120,12 +1944,14 @@ def analyze_video(
         r_scores=r_scores,
         r_random_baseline=r_rand,
         chunk_mod12=chunk_mod12,
-        r_step_scores=_step_phase_scores(pts_for_r),
+        r_step_scores=r_step_scores,
+        r_scores_usable=r_usable,
         kf25_chain_rate=_kf25_chain_rate(sc_frames),
         mini_gop=mini_gop,
         pkt_fft_freqs=plot_f,
         pkt_fft_amps=plot_a,
         pkt_fft_snr=pkt_fft_snr,
+        pkt_fft_nyquist_aggregate=nyquist_aggregate,
         tiny_600_pct=tiny_600_pct,
         tiny_1k_pct=tiny_1k_pct,
         win_times_min=w_times,
@@ -1146,6 +1972,7 @@ def analyze_video(
     if deep and ffmpeg and fps_nom >= 40.0:
         pkts_by_f = {int(frames[i]): (int(size_arr[i]), bool(kf_arr[i])) for i in range(n_total)}
         starts = _select_sample_starts(fps_nom, duration, win_stats, n_scenes=n_scenes, scene_dur_sec=scene_dur_sec, bit_rate_mbps=br)
+
         for idx, f0 in enumerate(starts):
             check_cancel()
             pct = 42 + int(52.0 * idx / max(1, len(starts)))
@@ -1176,11 +2003,14 @@ def _chart_mod_view(res: AnalysisResult) -> int:
     if 47.0 <= fps <= 53.0:
         return 2
     if fps >= 57.0:
-        src = res.suspected_source_fps
-        if abs(src - 24.0) < 0.01:
-            return 5
-        if abs(src - 30.0) < 0.01:
+        src = getattr(res, "suspected_source_fps", 0.0) or 0.0
+        if abs(src - 24.0) < 0.05:
+            return 5  # 24 -> 60 (2.5x) or 23.976 -> 59.94 (2.5x)
+        if abs(src - 30.0) < 0.05:
             return 2
+        if _is_ntsc_60(fps):
+            # No diagnosed source: the most common NTSC cadence grid is 2.5x.
+            return 5
         return 12
     return 12
 
@@ -1195,71 +2025,154 @@ def _chart_observations(res: AnalysisResult) -> list[str]:
     counts = (res.kf_mod_non_gop if use_ng else res.kf_mod).get(m, [])
     chi = (res.kf_chi2_non_gop if use_ng else res.kf_chi2).get(m, 0.0)
     basis = "非固定 GOP 切点" if use_ng else "全部关键帧 / 未检测到固定 GOP"
-    if counts:
-        n_used = sum(counts)
-        expected = n_used / len(counts)
-        hot = sorted(
-            ((i, c) for i, c in enumerate(counts) if c > expected * 1.4),
-            key=lambda pair: pair[1],
-            reverse=True,
-        )
-        if hot:
-            shown = "、".join(f"槽位 {i}={c}（{c / n_used * 100:.1f}%）" for i, c in hot[:6])
-            more = " 等" if len(hot) > 6 else ""
-            detail = f"高于均匀期望的槽位：{shown}{more}（均匀期望每槽 {expected:.1f}）"
-            if m == 12:
-                hint = "提示 25 fps 网格或 25→60 的 12 帧周期，需结合 R 与 FFT 确认。"
-            elif m == 5:
-                hint = "提示 24 fps 网格或 24→60 的周期，需结合 R 与 FFT 确认。"
-            elif m == 2:
-                hint = "提示奇偶位锁定（可见于 25→50 / 30→60 或低帧率时间线），需结合 R 与像素分析确认。"
-            else:
-                hint = "提示存在低帧率周期线索，需结合其他指标确认。"
-        else:
-            detail = f"各槽位接近均匀（均匀期望每槽 {expected:.1f}）"
-            hint = "本模数下未见明显低帧率周期锁定。"
-        obs.append(
-            f"- **关键帧 mod {m} 分布**（{basis}，共 {n_used} 个）：χ² = {chi:.1f}；{detail}。**判读**：{hint}"
-        )
-    else:
+    if not counts:
         obs.append(f"- **关键帧 mod {m} 分布**：无可用关键帧数据。")
+    else:
+        n_used = sum(counts)
+        if n_used < 30:
+            obs.append(
+                f"- **关键帧 mod {m} 分布**（{basis}，共 {n_used} 个）：χ² = {chi:.1f}；"
+                "样本不足 30 个，χ² 与槽位比例无统计效力。**判读**：关键帧周期证据不足，不据此判原生或补帧。"
+            )
+        else:
+            expected = n_used / len(counts)
+            hot = sorted(
+                ((i, c) for i, c in enumerate(counts) if c > expected * 1.4),
+                key=lambda pair: pair[1],
+                reverse=True,
+            )
+            if hot:
+                shown = "、".join(f"槽位 {i}={c}（{c / n_used * 100:.1f}%）" for i, c in hot[:6])
+                more = " 等" if len(hot) > 6 else ""
+                detail = f"高于均匀期望的槽位：{shown}{more}（均匀期望每槽 {expected:.1f}）"
+                if m == 12:
+                    hint = "提示 25 fps 网格或 25→60.000 fps 的 12 帧周期（不适用于 59.94 输出），需结合 R 与 FFT 确认。"
+                elif m == 5:
+                    hint = "提示 24 fps 网格或 24→60 / 23.976→59.94 的 2.5× 周期，需结合 R 与 FFT 确认。"
+                elif m == 2:
+                    hint = "提示奇偶位锁定（可见于 25→50 / 30→60 / 29.97→59.94 或低帧率时间线），需结合 R 与像素分析确认。"
+                else:
+                    hint = "提示存在低帧率周期线索，需结合其他指标确认。"
+            else:
+                detail = f"各槽位接近均匀（均匀期望每槽 {expected:.1f}）"
+                hint = "本模数下未见明显低帧率周期锁定。"
+            obs.append(
+                f"- **关键帧 mod {m} 分布**（{basis}，共 {n_used} 个）：χ² = {chi:.1f}；{detail}。**判读**：{hint}"
+            )
 
     # 2) circular phase concentration R
-    r24 = max(res.r_scores.get(24.0, 0.0), res.r_scores.get(23.976, 0.0))
-    r25 = res.r_scores.get(25.0, 0.0)
-    r30 = max(res.r_scores.get(30.0, 0.0), res.r_scores.get(29.97, 0.0))
-    baseline = max(res.r_random_baseline, 1e-12)
-    candidates = [(24.0, r24), (25.0, r25), (30.0, r30)]
-    best_hz, best_r = max(candidates, key=lambda pair: pair[1])
-    above = [f"{hz:g} fps" for hz, val in candidates if val >= 0.45]
-    r_tail = f"{'、'.join(above)} 达到 0.45 阈值" if above else "24 / 25 / 30 fps 均未达到 0.45 阈值"
-    r_line = (
-        f"- **源帧率相位集中度 R**：24 fps={r24:.4f}、25 fps={r25:.4f}、30 fps={r30:.4f}"
-        f"（随机基线≈{baseline:.3f}）；最高为 {best_hz:g} fps（约基线的 {best_r / baseline:.1f} 倍）；{r_tail}。"
-    )
-    phase_reset_used = False
-    if res.suspected_source_fps == 25.0 and r25 < 0.45 and res.r_step_scores.get(25.0, 0.0) > 0:
-        phase_reset_used = True
-        r_line += (
-            f" 全局相位可能被分段重置稀释：R_step(25)={res.r_step_scores[25.0]:.4f}，"
-            f"25→60 余数链命中率 {res.kf25_chain_rate * 100:.1f}%。"
+    r_usable = bool(getattr(res, "r_scores_usable", True)) and bool(res.r_scores)
+    if not r_usable:
+        n_cut = getattr(res, "non_gop_keyframes", 0)
+        obs.append(
+            f"- **源帧率相位集中度 R**：不适用——非固定 GOP 切点仅 {n_cut} 个（不足 30 个）。"
+            "固定 GOP 关键帧不参与相位统计，否则固定 GOP 周期会混叠成 23.976 / 29.97 Hz 的假锁定。"
+            "**判读**：关键帧相位统计无统计效力，本轮不用于判定。"
         )
-    if above:
-        r_hint = f"切点锁定在 {'、'.join(above)} 网格，支持低帧率源或补帧判断。"
-    elif phase_reset_used:
-        r_hint = "低帧率全局单相位 R 未达阈值，但 R_step 与余数链支持分段相位重置的 25→60 节奏。"
     else:
-        r_hint = "低帧率候选均未明显高于基线，未见低帧率网格锁定。"
-    r_line += f" **判读**：{r_hint}"
-    obs.append(r_line)
+        r24 = max(res.r_scores.get(24.0, 0.0), res.r_scores.get(23.976, 0.0))
+        r25 = res.r_scores.get(25.0, 0.0)
+        r30 = max(res.r_scores.get(30.0, 0.0), res.r_scores.get(29.97, 0.0))
+        baseline = max(res.r_random_baseline, 1e-12)
+        candidates = [(24.0, r24), (25.0, r25), (30.0, r30)]
+        best_hz, best_r = max(candidates, key=lambda pair: pair[1])
+        above = [f"{hz:g} fps" for hz, val in candidates if val >= 0.45]
+        r_tail = f"{'、'.join(above)} 达到 0.45 阈值" if above else "24 / 25 / 30 fps 均未达到 0.45 阈值"
+        r_line = (
+            f"- **源帧率相位集中度 R**：23.976/24 fps={r24:.4f}、25 fps={r25:.4f}、29.97/30 fps={r30:.4f}"
+            f"（随机基线≈{baseline:.3f}）；最高为 {best_hz:g} fps（约基线的 {best_r / baseline:.1f} 倍）；{r_tail}。"
+        )
+        # R_step / the 12-frame residue chain describe a 25 -> 60.000 cadence
+        # only.  Reporting them for a 50 fps file is meaningless, and quoting a
+        # R_step below its own 0.45 gate as "supporting" is simply wrong.
+        r_step25 = res.r_step_scores.get(25.0, 0.0)
+        ntsc_60 = _is_ntsc_60(res.fps_nom)
+        # 25 -> 60.000 cadence only: excludes 59.94 (handled separately above).
+        sixty_000 = 57.0 <= res.fps_nom <= 60.5 and not _is_ntsc_60(res.fps_nom)
+        phase_reset_used = False
+        if res.suspected_source_fps == 25.0 and r25 < 0.45 and r_step25 > 0:
+            if ntsc_60 and r_step25 >= 0.55:
+                phase_reset_used = True
+                r_line += (
+                    f" 全局相位可能被分段重置稀释：R_step(25)={r_step25:.4f}"
+                    f"（≥0.55 门槛，59.94 输出按时间相位判定，不用 12 帧余数链）。"
+                )
+            elif sixty_000 and r_step25 >= 0.45:
+                phase_reset_used = True
+                r_line += (
+                    f" 全局相位可能被分段重置稀释：R_step(25)={r_step25:.4f}，"
+                    f"25→60 余数链命中率 {res.kf25_chain_rate * 100:.1f}%。"
+                )
+            elif sixty_000:
+                r_line += (
+                    f" 相邻切点间隔的 R_step(25)={r_step25:.4f}，"
+                    "未达 0.45 的相位重置门槛，不足以支持 25→60 节奏。"
+                )
+            # 50 fps: R_step has no meaning for a 25->50 cadence, stay silent.
+        if above:
+            r_hint = f"切点锁定在 {'、'.join(above)} 网格，支持低帧率源或补帧判断。"
+        elif phase_reset_used:
+            if ntsc_60:
+                r_hint = "低帧率全局单相位 R 未达阈值，但 R_step(25) 支持分段相位重置的 25 Hz 节奏（59.94 输出按时间相位判定，不用 12 帧余数链）。"
+            else:
+                r_hint = "低帧率全局单相位 R 未达阈值，但 R_step 与余数链支持分段相位重置的 25→60 节奏。"
+        else:
+            r_hint = "低帧率候选均未明显高于基线，未见低帧率网格锁定。"
+        r_line += f" **判读**：{r_hint}"
+        obs.append(r_line)
 
     # 3) packet-size FFT
     target = res.suspected_source_fps
+    harm_idx = _gop_harmonic_index(target, res.fps_nom, res.mini_gop) if target > 0 else 0
+    step = (res.fps_nom / res.mini_gop) if res.mini_gop >= 2 else 0.0
+    nyquist = target > 0 and _is_nyquist(target, res.fps_nom)
+    nyq_aggregate = bool(getattr(res, "pkt_fft_nyquist_aggregate", False))
+    # Build the note from independent facts, because they can hold at the same
+    # time (50 fps + miniGOP=16 -> 25 Hz is the 8th harmonic AND the Nyquist bin).
+    note_parts: list[str] = []
+    if nyquist:
+        note_parts.append(
+            f"{target:g} Hz 是 {res.fps_nom:g} fps 的**奈奎斯特频率**（最后一个实数 bin）"
+            + (
+                "，且邻近频段仍处噪声底，说明该值聚合了全部奇偶交替分量、并未隔离窄带，"
+                "**此处的高 SNR 不代表存在窄峰**"
+                if nyq_aggregate
+                else "，但邻近频段呈明显窄峰上升沿，可视为真实周期峰而非宽频聚合"
+            )
+        )
+    if target > 0 and harm_idx:
+        note_parts.append(
+            f"{target:g} Hz 恰为 miniGOP={res.mini_gop} 的第 {harm_idx} 次谐波"
+            f"（谐波间距 {step:.4g} Hz），与橙色虚线重合的紫点线就是它本身，"
+            "该峰属编码器 QP 周期，**不构成独立的源帧率证据**"
+        )
+    elif target > 0 and res.mini_gop >= 2 and not nyquist:
+        note_parts.append(
+            f"{target:g} Hz 不落在 miniGOP={res.mini_gop} 的谐波上（谐波间距 {step:.4g} Hz），"
+            "该峰与编码器周期无关，可作为独立线索"
+        )
+    harmonic_note = ("；" + "；".join(note_parts)) if note_parts else ""
     if target > 0 and target in res.pkt_fft_snr:
         snr = res.pkt_fft_snr[target]
         level = "高于 3.5x 参考阈值" if snr >= 3.5 else "未达 3.5x 参考阈值"
         fft_prefix = f"高亮源频率 {target:g} Hz，SNR = {snr:.2f}x（{level}）"
-        if snr >= 3.5:
+        if nyquist and nyq_aggregate:
+            fft_hint = (
+                f"{target:g} Hz 落在奈奎斯特 bin，读数受奇偶交替总量驱动，"
+                "**不作为该源帧率的独立证据**；橙色虚线只是标记待验证频率，不代表图上测到窄峰。"
+                "判定应以关键帧 mod、R 与像素锐度周期为准。"
+            )
+        elif nyquist:
+            fft_hint = (
+                f"{target:g} Hz 位于奈奎斯特 bin，但邻频有清晰上升沿，"
+                "判定为真实窄峰，对该源周期构成支持。"
+            )
+        elif harm_idx:
+            fft_hint = (
+                f"{target:g} Hz 与 GOP 谐波重合，SNR 再高也只是编码器周期被放大，"
+                "FFT 对该源帧率判定**无独立支撑**，应以关键帧 mod、R 与像素抽检为准。"
+            )
+        elif snr >= 3.5:
             fft_hint = f"在 {target:g} Hz 形成有效峰，对该源周期构成一定支持。"
         else:
             fft_hint = "未形成显著独立峰，FFT 对该判定的支撑有限。"
@@ -1267,7 +2180,7 @@ def _chart_observations(res: AnalysisResult) -> list[str]:
         fft_prefix = "未锁定低帧率源，无高亮源频率"
         fft_hint = "无高亮源频率可作证据。"
     obs.append(
-        f"- **数据包大小 FFT 频谱**：{fft_prefix}；miniGOP={res.mini_gop or '未知'}"
+        f"- **数据包大小 FFT 频谱**：{fft_prefix}；miniGOP={res.mini_gop or '未知'}{harmonic_note}"
         "（紫色谐波是编码器周期，不作为源帧率证据）；其余频点 SNR 见第 2 节。"
         f"**判读**：{fft_hint}"
     )
@@ -1279,12 +2192,20 @@ def _chart_observations(res: AnalysisResult) -> list[str]:
     elif res.win_heavy_dup_pct >= 10.0:
         timeline_hint = "存在一定比例的单侧极小包聚集窗口，提示混合帧率或部分重复帧，需结合像素实测判断。"
     else:
-        timeline_hint = "未见大规模单侧极小包聚集；该图是数据包筛查，不能单独替代像素分析或排除非奇偶交替节奏。"
+        timeline_hint = "未见大规模单侧极小包聚集；该图是数据包筛查，不能单独替代像素分析或排除非奇偶交替节奏（如 2:3 的 5 帧下拉）。"
     n_hold = sum(1 for s in res.scenes if s.hold_kind)
-    hold_obs = (
-        f" 深度像素实测确认 {n_hold}/{len(res.scenes)} 段交替保持（奇数帧 {sum(1 for s in res.scenes if s.hold_kind == 'odd')} 段、偶数帧 {sum(1 for s in res.scenes if s.hold_kind == 'even')} 段）。"
-        if res.scenes else ""
-    )
+    if res.scenes:
+        n_odd = sum(1 for s in res.scenes if s.hold_kind == "odd")
+        n_even = sum(1 for s in res.scenes if s.hold_kind == "even")
+        n_pd = sum(1 for s in res.scenes if s.hold_kind == "pulldown")
+        hold_detail = f"奇数帧 {n_odd} 段、偶数帧 {n_even} 段"
+        if n_pd:
+            hold_detail += f"、2:3 下拉 {n_pd} 段"
+        hold_obs = (
+            f" 深度像素实测确认 {n_hold}/{len(res.scenes)} 段重复保持（{hold_detail}）。"
+        )
+    else:
+        hold_obs = ""
     obs.append(
         f"- **全片 2s 窗口双侧极小包筛查**（任一侧 <{res.hold_pkt_thresh}B 且另一侧不同时偏低）："
         f"混合构成段占比估计：绿色原生高帧特征段 ≈{res.win_active_pct:.1f}%、黄色混合过渡段 ≈{res.win_mixed_pct:.1f}%、"
@@ -1312,6 +2233,7 @@ def _scene_observations(res: AnalysisResult) -> list[str]:
     holds = [s for s in scenes if s.hold_kind]
     odd_holds = sum(1 for s in holds if s.hold_kind == "odd")
     even_holds = sum(1 for s in holds if s.hold_kind == "even")
+    pd_holds = sum(1 for s in holds if s.hold_kind == "pulldown")
 
     if avg_dup >= 25.0:
         dup_hint = "重复帧占比较高，支持含大量重复帧的判断。"
@@ -1340,10 +2262,12 @@ def _scene_observations(res: AnalysisResult) -> list[str]:
             "无明显谱峰，未见稳定运动节奏。"
         )
     return [
-        f"- **汇总**：{n} 个抽样场景，低差异重复帧平均 {avg_dup:.1f}%"
+        f"- **汇总**：{n} 个抽样场景，近零帧差平均 {avg_dup:.1f}%"
         f"（范围 {min(dup_pcts):.1f}%–{max(dup_pcts):.1f}%）；"
-        f"MAE 偶/奇比 {min(mae_ratios):.3f}–{max(mae_ratios):.3f}；"
-        f"像素确认交替保持 {len(holds)}/{n} 段（奇数帧保持 {odd_holds}、偶数帧保持 {even_holds}）。",
+        f"MAE 偶/奇比 {format_ratio(min(mae_ratios))}–{format_ratio(max(mae_ratios))}；"
+        f"像素确认重复保持 {len(holds)}/{n} 段（奇数帧保持 {odd_holds}、偶数帧保持 {even_holds}"
+        + (f"、2:3 下拉保持 {pd_holds}" if pd_holds else "")
+        + "）。",
         f"- **判读**：{dup_hint}{sym_hint}{fft_hint}"
         f"（锐度/HF FFT 中位数 {med_sharp:.2f}x / {med_hf:.2f}x，"
         "受 miniGOP QP 周期影响，仅作辅助。）",
@@ -1364,6 +2288,32 @@ def format_markdown_report(res: AnalysisResult) -> str:
     if res.verdict_caveat:
         lines.append(f"- **严谨提示**：{res.verdict_caveat}")
 
+    r_usable = bool(getattr(res, "r_scores_usable", True)) and bool(res.r_scores)
+    if r_usable:
+        r_summary = (
+            f"- 圆周相位集中度 `R`（随机基线 ≈ `{res.r_random_baseline:.3f}`）："
+            + "，".join(
+                f"`{k:g}fps={v:.4f}`"
+                for k, v in res.r_scores.items()
+                if k in (23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0)
+            )
+        )
+    else:
+        r_summary = (
+            f"- 圆周相位集中度 `R`：不适用（非固定 GOP 切点仅 `{res.non_gop_keyframes}` 个，不足 30 个；"
+            "固定 GOP 不计入，避免编码周期混叠）。"
+        )
+    # R_step and the 12-frame residue chain only describe a 25 -> 60.000 cadence.
+    # Printing them for 50 fps (or 59.94) invites reading a 25->60 metric as
+    # evidence about a 25->50 file, which is meaningless.
+    phase_line = ""
+    if 57.0 <= res.fps_nom <= 60.5 and not _is_ntsc_60(res.fps_nom):
+        step25 = f"{res.r_step_scores.get(25.0, 0.0):.4f}" if getattr(res, "r_step_scores", None) else "不适用"
+        phase_line = (
+            f"- 相位重置稳健指标：相邻非 GOP 关键帧间隔 `R_step(25)`=`{step25}`；"
+            f"`25→60` 余数链命中率 `{res.kf25_chain_rate * 100:.1f}%`（随机期望 ≈ `75.0%`）"
+        )
+
     lines += [
         "",
         "## 1. 基础规格",
@@ -1377,9 +2327,8 @@ def format_markdown_report(res: AnalysisResult) -> str:
         f"- 关键帧 `mod 2`：`{res.kf_mod_non_gop.get(2, res.kf_mod.get(2))}`（`χ²={res.kf_chi2_non_gop.get(2, res.kf_chi2.get(2)):.1f}`，奇偶翻转率 `{res.kf_m2_switch_rate*100:.1f}%`）",
         f"- 关键帧 `mod 12`：`{res.kf_mod_non_gop.get(12, res.kf_mod.get(12))}`（`χ²={res.kf_chi2_non_gop.get(12, res.kf_chi2.get(12)):.1f}`）",
         f"- 关键帧 `mod 5`：`{res.kf_mod_non_gop.get(5, res.kf_mod.get(5))}`（`χ²={res.kf_chi2_non_gop.get(5, res.kf_chi2.get(5)):.1f}`）",
-        f"- 圆周相位集中度 `R`（随机基线 ≈ `{res.r_random_baseline:.3f}`）："
-        + "，".join(f"`{k:g}fps={v:.4f}`" for k, v in res.r_scores.items() if k in (23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 60.0)),
-        f"- 相位重置稳健指标：相邻非 GOP 关键帧间隔 `R_step(25)`=`{res.r_step_scores.get(25.0, 0.0):.4f}`；`25→60` 余数链命中率 `{res.kf25_chain_rate * 100:.1f}%`（随机期望 ≈ `75.0%`）",
+        r_summary,
+        *([phase_line] if phase_line else []),
         f"- 包大小 FFT SNR：" + "，".join(f"`{k:g}Hz={v:.2f}x`" for k, v in sorted(res.pkt_fft_snr.items())),
         f"- 混合构成估计（2 秒窗口双侧包筛查的段占比，非逐帧真值）：原生高帧特征段 ≈ `{res.win_active_pct:.1f}%` | 25 fps 重复帧段 ≈ `{res.win_heavy_dup_pct:.1f}%` | 混合过渡段 ≈ `{res.win_mixed_pct:.1f}%` | 其他 ≈ `{res.win_other_pct:.1f}%`；定向抽检候选窗口占比 `{res.win_hold_candidate_pct:.1f}%`",
         f"- 极小包占比：`<{res.dup_pkt_thresh}B` `{res.tiny_dup_pct:.1f}%`，`<600B` `{res.tiny_600_pct:.1f}%`，`<1KB` `{res.tiny_1k_pct:.1f}%`",
@@ -1393,7 +2342,7 @@ def format_markdown_report(res: AnalysisResult) -> str:
         lines += [
             "",
             "## 4. 动态片段像素抽检",
-            f"| 时间点 | 重复帧 (`<0.05`) | 包大小偶/奇比 | `MAE` 偶/奇比 | `Lap diff` 偶/奇比 | `Lin-res` 偶/奇比 | `MAE {hz}Hz` | 锐度偶/奇比 | 锐度 `{hz}Hz` |",
+            f"| 时间点 | 近零帧差 (`<0.05`) | 包大小偶/奇比 | `MAE` 偶/奇比 | `Lap diff` 偶/奇比 | `Lin-res` 偶/奇比 | `MAE {hz}Hz` | 锐度偶/奇比 | 锐度 `{hz}Hz` |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
         for s in res.scenes:
@@ -1401,8 +2350,8 @@ def format_markdown_report(res: AnalysisResult) -> str:
             fft_mae, fft_sharp, _fft_hf = s.fft_at(scene_hz)
             lines.append(
                 f"| `{mm:02d}:{ss:02d}` | `{s.dup_lt_005}/{s.n_frames-1}` | `{s.pkt_ratio:.2f}x` | "
-                f"`{s.mae_ratio:.3f}` | `{s.lap_diff_ratio:.3f}` | `{s.lin_res_ratio:.3f}` | "
-                f"`{fft_mae:.2f}x` | `{s.sharp_ratio:.3f}` | `{fft_sharp:.2f}x` |"
+                f"`{format_ratio(s.mae_ratio)}` | `{format_ratio(s.lap_diff_ratio)}` | `{format_ratio(s.lin_res_ratio)}` | "
+                f"`{fft_mae:.2f}x` | `{format_ratio(s.sharp_ratio)}` | `{fft_sharp:.2f}x` |"
             )
         lines += ["", *_scene_observations(res)]
 

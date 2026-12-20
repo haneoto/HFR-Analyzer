@@ -56,7 +56,7 @@ from charts import ModHistChart, RScoresChart, SceneEvidenceChart, SpectrumChart
 from html_report import build_html_report
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".ts", ".m2ts", ".avi", ".webm", ".flv", ".wmv"}
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "hfr_analyzer.ico")
 ASSET_DIR = os.path.dirname(ICON_PATH).replace("\\", "/")
 

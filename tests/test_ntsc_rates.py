@@ -407,12 +407,7 @@ class NtscPixelHoldTests(unittest.TestCase):
         self.assertEqual(analyzer._sharpness_cadence([one])[0], 1)
         self.assertEqual(analyzer._sharpness_cadence([one])[1], 0.0)  # below min_scenes
 
-    def test_sharpness_cadence_is_rejected_on_a_gop_harmonic(self):
-        """Native 50 fps + miniGOP=4 puts 25 Hz on the 2nd harmonic (12.5 Hz step).
-
-        That sample really does show a strong 25 Hz sharpness pulse, but it is
-        encoder QP allocation, so the cadence must be refused outright.
-        """
+    def _harmonic_scenes(self):
         scenes = []
         for i in range(4):
             s = scene(start_sec=float(i * 100), fft25=0.0)
@@ -420,34 +415,111 @@ class NtscPixelHoldTests(unittest.TestCase):
             s.fft_hf_24, s.fft_sharp_24 = 1.6, 1.1
             s.fft_hf_30, s.fft_sharp_30 = 0.0, 0.0
             scenes.append(s)
-        # Without the harmonic guard these scenes would qualify...
+        return scenes
+
+    def test_sharpness_cadence_is_rejected_on_a_gop_harmonic(self):
+        """The geometric cadence check refuses every 25 Hz miniGOP harmonic."""
+        scenes = self._harmonic_scenes()
+        # Without harmonic knowledge these scenes would qualify...
         self.assertEqual(analyzer._sharpness_cadence(scenes)[0], 4)
-        # ...but with miniGOP=4 @ 50 fps and a normal harmonic family they must
-        # be rejected (packet ratio below 2x means pure encoder periodicity).
-        self.assertEqual(
-            analyzer._sharpness_cadence(scenes, fps=50.0, mini_gop=4, packet_harmonic_ratio=0.22)[0], 0
-        )
+        # ...but with miniGOP=4 @ 50 fps 25 Hz is the 2nd harmonic -> refused.
+        self.assertEqual(analyzer._sharpness_cadence(scenes, fps=50.0, mini_gop=4)[0], 0)
         # miniGOP=3 (16.67 Hz step) leaves 25 Hz off-harmonic -> still accepted.
         self.assertEqual(analyzer._sharpness_cadence(scenes, fps=50.0, mini_gop=3)[0], 4)
         # miniGOP unknown -> no harmonic knowledge, keep the plain result.
         self.assertEqual(analyzer._sharpness_cadence(scenes, fps=50.0, mini_gop=0)[0], 4)
 
-    def test_interpolation_overriding_a_harmonic_is_accepted(self):
-        """Sample E: miniGOP=4 puts 25 Hz on a harmonic, yet packet 25/12.5 = 9.7x.
+    @staticmethod
+    def _weak_layer(scenes):
+        for s in scenes:
+            s.gop_breakdown = [
+                (0, 27.2, 0.93, 1.89), (1, 20.7, 0.92, 1.84),
+                (2, 25.9, 0.94, 1.92), (3, 22.6, 0.92, 1.84),
+            ]
+        return scenes
 
-        A native sample of the same shape measures 0.22x, so a ratio far above
-        the harmonic family means interpolation energy sits on top of it.
-        """
-        scenes = []
-        for i in range(4):
-            s = scene(start_sec=float(i * 100), fft25=0.0)
-            s.fft_hf_25, s.fft_sharp_25 = 6.0, 4.2
-            s.fft_hf_24, s.fft_sharp_24 = 1.0, 1.0
-            s.fft_hf_30, s.fft_sharp_30 = 0.0, 0.0
-            scenes.append(s)
-        self.assertEqual(
-            analyzer._sharpness_cadence(scenes, fps=50.0, mini_gop=4, packet_harmonic_ratio=9.69)[0], 4
+    @staticmethod
+    def _strong_layer(scenes):
+        for s in scenes:
+            s.gop_breakdown = [
+                (0, 143.9, 3.51, 26.98), (1, 15.6, 3.25, 23.32),
+                (2, 137.5, 3.51, 26.98), (3, 15.6, 3.25, 23.32),
+            ]
+        return scenes
+
+    def test_policy_keeps_true_interpolation_with_weak_layer_and_symmetric_mae(self):
+        """Sample E shape: 25 Hz is harmonic, but offset layers are weak (~1.1x)
+        and MAE is symmetric, so the cadence remains interpolation evidence."""
+        scenes = self._weak_layer(self._harmonic_scenes())
+        policy = analyzer._sharpness_evidence_policy(scenes, fps=50.0, mini_gop=4)
+        self.assertEqual(policy["harmonic"], 2)
+        self.assertEqual(policy["raw_hits"], 4)
+        self.assertTrue(policy["mae_symmetric"])
+        self.assertFalse(policy["strong_layer"])
+        self.assertTrue(policy["valid"])
+        self.assertEqual(policy["hits"], 4)
+        self.assertFalse(policy["evidence_veto"])
+
+    def test_policy_rejects_strong_offset_layer_as_encoder_confound(self):
+        """Sample C shape: symmetric MAE but even/odd layers differ >=2x -> veto."""
+        scenes = self._strong_layer(self._harmonic_scenes())
+        policy = analyzer._sharpness_evidence_policy(scenes, fps=50.0, mini_gop=4)
+        self.assertEqual(policy["raw_hits"], 4)
+        self.assertTrue(policy["mae_symmetric"])
+        self.assertTrue(policy["strong_layer"])
+        self.assertFalse(policy["valid"])
+        self.assertEqual(policy["hits"], 0)
+        self.assertIn("强编码层级", policy["veto_note"])
+
+    def test_policy_rejects_asymmetric_mae_even_with_weak_layer(self):
+        """TS shape: a selective peak but asymmetric MAE is not smooth interpolation."""
+        scenes = self._weak_layer(self._harmonic_scenes())
+        for i, s in enumerate(scenes):
+            s.mae_even, s.mae_odd = (3.0, 1.0) if i % 2 == 0 else (1.0, 3.0)
+            s.mae_ratio = s.mae_even / s.mae_odd
+        policy = analyzer._sharpness_evidence_policy(scenes, fps=50.0, mini_gop=4)
+        self.assertEqual(policy["raw_hits"], 4)
+        self.assertFalse(policy["mae_symmetric"])
+        self.assertFalse(policy["valid"])
+        self.assertEqual(policy["hits"], 0)
+        self.assertIn("MAE 偶/奇不对称", policy["veto_note"])
+
+    def test_confounded_layer_shape_with_asymmetric_mae_is_uncertain(self):
+        scenes = self._strong_layer(self._harmonic_scenes())
+        for i, s in enumerate(scenes):
+            s.mae_even, s.mae_odd = (3.0, 1.0) if i % 2 == 0 else (1.0, 3.0)
+            s.mae_ratio = s.mae_even / s.mae_odd
+            s.fft_mae_25 = 12.0
+        res = make_result(
+            fps=50.0, r_scores={}, r_usable=False, cuts=46, fixed_gops=[48], scenes=scenes
         )
+        res.mini_gop = 4
+        res.pkt_fft_snr = {25.0: 270.61, 12.5: 104.17}
+        analyzer._decide_verdict(res)
+        self.assertEqual(res.verdict_code, "uncertain")
+        self.assertEqual(res.verdict_confidence, "中")
+        self.assertIn("编码层级混杂", res.verdict_title)
+        self.assertIn("强 QP/B 帧层级", res.verdict_explanation)
+
+    def test_true_interpolation_shape_with_weak_layer_stays_interp(self):
+        scenes = self._weak_layer(self._harmonic_scenes())
+        for s in scenes:
+            s.mae_even = s.mae_odd = 2.0
+            s.mae_ratio = 1.0
+            s.fft_mae_25 = 0.8
+            # Mild SNR like sample E (median below 4.5 -> 中–高 confidence).
+            s.fft_hf_25, s.fft_sharp_25 = 3.8, 3.6
+        res = make_result(
+            fps=50.0, r_scores={}, r_usable=False, cuts=1, fixed_gops=[250], scenes=scenes
+        )
+        res.mini_gop = 4
+        res.pkt_fft_snr = {25.0: 44.45, 12.5: 4.59}
+        analyzer._decide_verdict(res)
+        self.assertEqual(res.verdict_code, "interp")
+        self.assertEqual(res.verdict_confidence, "中–高")
+        self.assertIn("恰为第 2 次谐波", res.verdict_explanation)
+        self.assertIn("包大小中位对比仅", res.verdict_explanation)
+        self.assertIn("MAE 偶/奇对称", res.verdict_explanation)
 
     def test_mini_gop_uses_reorder_depth_not_keyframe_jump(self):
         """A short B frame right after a keyframe used to defeat detection.
@@ -477,6 +549,12 @@ class NtscPixelHoldTests(unittest.TestCase):
             s.fft_hf_25, s.fft_sharp_25 = (16.3, 16.6) if i in (0, 4, 5) else (1.2, 1.1)
             s.fft_hf_24, s.fft_sharp_24 = 1.6, 1.1
             s.fft_hf_30, s.fft_sharp_30 = 0.0, 0.0
+            # Real native sample C has strong even/odd offset layers, so its
+            # 25 Hz sharpness pulse is encoder layering, not interpolation.
+            s.gop_breakdown = [
+                (0, 78.9, 4.10, 70.0), (1, 11.2, 3.90, 65.0),
+                (2, 19.2, 4.00, 67.0), (3, 11.5, 3.90, 65.0),
+            ]
             scenes.append(s)
         res = make_result(fps=50.0, r_scores={}, r_usable=False, cuts=1, fixed_gops=[250], scenes=scenes)
         res.mini_gop = 4
@@ -830,15 +908,22 @@ class SceneEvidenceReportTests(unittest.TestCase):
     def test_gop_harmonic_veto_marks_every_scene_as_not_hit(self):
         res = self._result()
         res.mini_gop = 4
-        res.pkt_fft_snr = {25.0: 3.0, 12.5: 15.0}  # 25/12.5 = 0.20 < 2 -> encoder period
+        res.pkt_fft_snr = {25.0: 270.61, 12.5: 104.17}
+        # Strong even/odd offset packet layers make 25 Hz encoder periodicity.
+        for s in res.scenes:
+            s.gop_breakdown = [
+                (0, 143.9, 3.51, 26.98), (1, 15.6, 3.25, 23.32),
+                (2, 137.5, 3.51, 26.98), (3, 15.6, 3.25, 23.32),
+            ]
         ev = analyzer._scene_evidence_series(res)
+        self.assertTrue(ev["evidence_veto"])
         self.assertTrue(ev["harmonic_veto"])
         self.assertEqual(ev["hits"], [False, False, False])
         self.assertIn("第 2 次谐波", ev["veto_note"])
+        self.assertIn("强编码层级", ev["veto_note"])
         text = "\n".join(analyzer._scene_evidence_observations(res))
         self.assertIn("3 段均被排除，不纳入命中统计", text)
-        self.assertNotIn("不计命中", text)
-        self.assertNotIn("0 段命中", text)
+        self.assertIn("不提供可靠的插帧锐度周期证据", text)
         self.assertIn("按编码器周期排除", text)
 
     def test_markdown_report_carries_the_chart_judgement(self):

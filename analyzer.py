@@ -47,6 +47,13 @@ HOLD_PKT_SCREEN_OTHER_MAX_PCT = 20.0
 # Decoded pixel cadence: a held frame is nearly identical to its predecessor.
 HOLD_PIX_MAE = 0.05
 HOLD_PIX_ACTIVE_MAE = 0.25
+SCENE_EVIDENCE_THRESHOLD = 3.5
+SCENE_EVIDENCE_SELECTIVITY = 1.8
+# A miniGOP even/odd offset layer whose median packet sizes differ by >=2x is
+# strong enough to create a 25 Hz sharpness/HF cadence by itself (I/P reference
+# layers vs cheap B layers).  Weak layer contrast (e.g. ~1.1x) cannot explain
+# a full 25 Hz sharpness pulse on its own.
+LAYER_PACKET_CONTRAST_STRONG = 2.0
 
 
 def find_binary(name: str) -> Optional[str]:
@@ -651,47 +658,172 @@ def _pixels_contradict_interp(
     )
 
 
+def _pixel_mae_symmetry(scenes: list) -> tuple[list, list, bool]:
+    """Return ``(pure_scenes, symmetric_scenes, mae_symmetric)``.
+
+    Smooth interpolation creates intermediate frames, so the motion on the two
+    sides of each generated frame is similar and the even/odd MAE ratio stays
+    near 1 while the 25 Hz MAE spectrum stays quiet.  A strong miniGOP layer
+    alternates compressed/reference pictures instead and leaves an asymmetric
+    MAE sequence (measured up to 3x between parities).
+    """
+    pure = [
+        s for s in scenes
+        if int(getattr(s, "dup_lt_005", 0) or 0) <= max(2, int((getattr(s, "n_frames", 0) or 0) * 0.02))
+    ]
+    n_pure = len(pure)
+    sym = []
+    for s in pure:
+        ratio = float(getattr(s, "mae_ratio", 9.9))
+        mae25 = getattr(s, "fft_mae_25", None)
+        if mae25 is None:
+            fft_at = getattr(s, "fft_at", None)
+            if callable(fft_at):
+                try:
+                    mae25 = fft_at(25.0)[0]
+                except Exception:  # pragma: no cover - defensive for partial test doubles
+                    mae25 = 0.0
+            else:
+                mae25 = 0.0
+        if 0.85 <= ratio <= 1.15 and float(mae25) < 2.5:
+            sym.append(s)
+    ok = (n_pure >= 2 and len(sym) >= max(2, math.ceil(n_pure * 0.6))) or (
+        n_pure == 1 and len(sym) == 1
+    )
+    return pure, sym, ok
+
+
+def _gop_layer_packet_contrast(scenes: list, mini_gop: int) -> float:
+    """Median even/odd offset packet-size contrast across sampled scenes.
+
+    ``gop_breakdown`` rows are (offset, median packet KB, median HF, median
+    sharpness) relative to the last keyframe.  For an even miniGOP the even
+    offsets are the reference/high-quality layer and the odd offsets the cheap
+    B layer.  A ratio near 1 means the encoder is not strongly alternating
+    quality by parity; >=2 means it is a plausible source of a 25 Hz pulse.
+    """
+    if mini_gop < 2 or mini_gop % 2:
+        return 1.0
+    ratios: list[float] = []
+    for s in scenes:
+        rows = getattr(s, "gop_breakdown", None) or []
+        even = [float(r[1]) for r in rows if int(r[0]) % 2 == 0 and float(r[1]) > 0]
+        odd = [float(r[1]) for r in rows if int(r[0]) % 2 == 1 and float(r[1]) > 0]
+        if even and odd:
+            e, o = float(np.mean(even)), float(np.mean(odd))
+            if e > 0 and o > 0:
+                ratios.append(max(e, o) / min(e, o))
+    return float(np.median(ratios)) if ratios else 1.0
+
+
+def _sharpness_evidence_policy(
+    scenes: list,
+    fps: float,
+    mini_gop: int,
+    pure_scenes: list | None = None,
+    mae_sym: bool | None = None,
+) -> dict:
+    """Decide whether a 25 Hz sharpness cadence may count as interp evidence.
+
+    The cadence alone is not proof: 50 fps HEVC with an even miniGOP puts 25 Hz
+    on a GOP harmonic, and when every keyframe has the same parity the even/
+    odd offset layers alias one-to-one onto absolute parity.  A strong layer
+    contrast then produces a 25 Hz square wave with no interpolation at all.
+
+    Keep the sharpness evidence only when it survives two independent checks:
+      * ``mae_symmetric`` -- smooth in-between frames leave adjacent motion
+        balanced; strong quality layers do not (e.g. measured 3.0x vs 1.0x).
+      * the miniGOP even/odd packet layer is weak (<2x), so it cannot explain
+        the pulse by itself (measured ~1.1x for a true interpolation sample
+        vs 6-12x+ for layered native/confounded samples).
+    """
+    raw_hits, raw_snr, raw_sel = _sharpness_cadence(scenes)
+    if pure_scenes is None or mae_sym is None:
+        pure_scenes, _sym, mae_sym = _pixel_mae_symmetry(scenes)
+    clean_mae = bool(pure_scenes and mae_sym)
+    harmonic = (
+        _gop_harmonic_index(25.0, fps, mini_gop)
+        if fps > 0 and mini_gop >= 2
+        else 0
+    )
+    layer_ratio = _gop_layer_packet_contrast(scenes, mini_gop)
+    strong_layer = bool(harmonic and layer_ratio >= LAYER_PACKET_CONTRAST_STRONG)
+    if harmonic:
+        valid = bool(clean_mae and not strong_layer)
+    else:
+        valid = bool(clean_mae)
+    evidence_veto = not valid
+    veto_note = ""
+    if evidence_veto:
+        mae_txt = ""
+        if not clean_mae:
+            mae_txt = "，且帧间运动量 MAE 偶/奇不对称，不满足平滑插帧的对称运动特征"
+        if harmonic and strong_layer:
+            veto_note = (
+                f"25 Hz 是 miniGOP={mini_gop} 的第 {harmonic} 次谐波，"
+                f"且 even/odd offset 层的包大小中位对比达 {layer_ratio:.1f}×（≥{LAYER_PACKET_CONTRAST_STRONG:g}×），"
+                f"强编码层级本身即可产生 25 Hz 交替{mae_txt}，按编码器周期排除"
+            )
+        elif harmonic:
+            veto_note = (
+                f"25 Hz 是 miniGOP={mini_gop} 的第 {harmonic} 次谐波{mae_txt}，按编码器周期排除"
+            )
+        else:
+            veto_note = f"帧间运动量 MAE 偶/奇不对称{mae_txt}，不满足平滑插帧的对称性前提，不计为锐度周期证据"
+    return {
+        "raw_hits": raw_hits,
+        "hits": raw_hits if valid else 0,
+        "raw_snr": raw_snr,
+        "raw_sel": raw_sel,
+        "harmonic": harmonic,
+        "mae_symmetric": clean_mae,
+        "layer_packet_contrast": layer_ratio,
+        "strong_layer": strong_layer,
+        "valid": valid,
+        "evidence_veto": evidence_veto,
+        "veto_note": veto_note,
+    }
+
+
 def _sharpness_cadence(
     scenes: list,
     hz: float = 25.0,
     min_scenes: int = 2,
     fps: float = 0.0,
     mini_gop: int = 0,
-    packet_harmonic_ratio: float = 0.0,
 ) -> tuple[int, float, float]:
     """Count scenes whose sharpness/HF energy is locked to ``hz``.
 
-    Interpolation leaves a sharpness/QP signature at the *source* rate even when
-    the frame-difference (MAE) sequence looks perfectly symmetric: the synthesised
-    frame is always slightly softer than the real ones, so |Laplacian| energy
-    oscillates at the source rate.  A scene counts only when the peak is
-    *selective* -- clearly above both the 24 Hz neighbour and the other probe --
-    so ordinary motion or a GOP harmonic cannot pass.
+    Interpolation leaves a sharpness signature at the *source* rate even when
+    repeated frames do not: the synthesised frame is slightly softer than the
+    real ones, so |Laplacian| energy oscillates at the source rate.  A scene
+    counts only when the peak is *selective* -- 3.5x and clearly above the
+    24 Hz neighbour -- so ordinary motion does not pass.
 
-    When ``fps`` / ``mini_gop`` are supplied and ``hz`` lands on a miniGOP
-    harmonic, the cadence is rejected *unless* the packet spectrum shows the
-    probe far above its lower harmonic sibling.  A native 50 fps encode with
-    miniGOP=4 has a 12.5 Hz step, so 25 Hz is its 2nd harmonic and the pulse is
-    usually just QP allocation (measured: 25 Hz / 12.5 Hz = 0.22x on a native
-    sample).  A real 25->50 interpolation adds energy on top of that harmonic
-    (measured: 9.7x), which is what ``packet_harmonic_ratio`` lets through.
+    With ``fps``/``mini_gop`` supplied, a probe landing on a miniGOP harmonic
+    is rejected outright here.  Callers that have independent temporal
+    evidence (symmetric MAE + weak layer contrast) use
+    ``_sharpness_evidence_policy`` to decide whether the raw cadence may be
+    counted despite the harmonic.
 
     Returns (qualifying_scene_count, median_snr, median_selectivity).
     """
     if fps > 0 and mini_gop >= 2 and _gop_harmonic_index(hz, fps, mini_gop):
-        # Only override the harmonic explanation when the probe clearly exceeds
-        # the harmonic family it belongs to.
-        if packet_harmonic_ratio < 2.0:
-            return 0, 0.0, 0.0
+        return 0, 0.0, 0.0
     hits = 0
     snrs: list[float] = []
     sels: list[float] = []
     for s in scenes:
-        snr = max(s.fft_hf_25, s.fft_sharp_25)
+        snr = max(float(getattr(s, "fft_hf_25", 0.0) or 0.0), float(getattr(s, "fft_sharp_25", 0.0) or 0.0))
         if snr < 3.5:
             continue
         # 25 Hz must beat the 24 Hz probe and the 30 Hz probe (0.0 at 50 fps).
-        neighbour = max(s.fft_hf_24, s.fft_sharp_24, s.fft_hf_30, s.fft_sharp_30)
+        neighbour = max(
+            float(getattr(s, "fft_hf_24", 0.0) or 0.0),
+            float(getattr(s, "fft_sharp_24", 0.0) or 0.0),
+            float(getattr(s, "fft_hf_30", 0.0) or 0.0),
+            float(getattr(s, "fft_sharp_30", 0.0) or 0.0),
+        )
         if snr < neighbour * 1.8:
             continue
         hits += 1
@@ -801,6 +933,8 @@ def _analyze_scene_pixels(
     kf_frames: np.ndarray,
     pkts_by_f: dict[int, tuple[int, bool]],
     mini_gop: int,
+    kf_pts: Optional[np.ndarray] = None,
+    container_start_time: float = 0.0,
     dur_sec: float = 5.0,
 ) -> SceneResult:
     cw = min(640, (width // 2) * 2)
@@ -811,7 +945,17 @@ def _analyze_scene_pixels(
     # Locate nearest preceding keyframe for exact frame-aligned seek
     idx_le = np.searchsorted(kf_frames, f0, side="right") - 1
     kf_f = int(kf_frames[idx_le]) if idx_le >= 0 else 0
-    kf_t = kf_f / fps_nom
+    if idx_le >= 0 and kf_pts is not None and idx_le < len(kf_pts):
+        # Actual packet PTS is more accurate than kf_f / fps when frame indices
+        # were rounded to integers.
+        kf_abs_t = float(kf_pts[idx_le])
+    else:
+        kf_abs_t = kf_f / fps_nom
+    # ffmpeg input seeking interprets -ss relative to the container start_time
+    # (TS broadcast captures often start at 1.4 s, not 0).  Frame indices here
+    # are absolute PTS * fps, so subtract start_time; nudge back slightly so the
+    # keyframe itself is not discarded by accurate_seek's timestamp compare.
+    kf_t = max(0.0, kf_abs_t - float(container_start_time) - 0.001)
     skip = max(0, f0 - kf_f)
     n_need = max(60, int(round(dur_sec * fps_nom)))
 
@@ -826,7 +970,13 @@ def _analyze_scene_pixels(
         "-f", "rawvideo",
         "-",
     ]
-    raw = subprocess.check_output(cmd, creationflags=_CREATE_NO_WINDOW)
+    # Seeking straight to a CRA keyframe makes the decoder log missing-reference
+    # warnings for RASL leading pictures that are outside the selected range;
+    # the output frames match a clean sequential decode (verified), so keep the
+    # console quiet.  A broken/short decode is still caught by the count check.
+    raw = subprocess.check_output(
+        cmd, stderr=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW
+    )
     frame_bytes = cw * ch
     n = len(raw) // frame_bytes
     if n < 20:
@@ -992,7 +1142,7 @@ def _decide_verdict(res: AnalysisResult) -> None:
         return
 
     # Helper stats from sampled active scenes (use robust majority/median to resist single flash/strobe shots)
-    pure_scenes = [s for s in res.scenes if s.dup_lt_005 <= max(2, int(s.n_frames * 0.02))]
+    pure_scenes, sym_scenes, mae_sym = _pixel_mae_symmetry(res.scenes)
     n_pure = len(pure_scenes)
     avg_dup_pct = (
         float(np.mean([100.0 * s.dup_lt_005 / max(1, s.n_frames - 1) for s in res.scenes]))
@@ -1000,12 +1150,8 @@ def _decide_verdict(res: AnalysisResult) -> None:
     )
     max_px_25 = max([max(s.fft_sharp_25, s.fft_hf_25, s.fft_mae_25) for s in res.scenes], default=0.0)
     med_mae_25 = float(np.median([s.fft_mae_25 for s in pure_scenes])) if pure_scenes else 0.0
-    sym_scenes = [s for s in pure_scenes if 0.85 <= s.mae_ratio <= 1.15 and s.fft_mae_25 < 2.5]
     mae_ratios = [s.mae_ratio for s in pure_scenes]
     sym_ratios = [s.mae_ratio for s in sym_scenes]
-    mae_sym = (n_pure >= 2 and len(sym_scenes) >= max(2, math.ceil(n_pure * 0.6))) or (
-        n_pure == 1 and len(sym_scenes) == 1
-    )
     for s in res.scenes:
         s.hold_kind = _scene_hold_kind(s)
     hold_scenes = [s for s in res.scenes if s.hold_kind]
@@ -1534,29 +1680,26 @@ def _decide_verdict(res: AnalysisResult) -> None:
             return
 
         # Sharpness cadence: the signature that survives when a smooth 25->50
-        # interpolation leaves no holds and a symmetric MAE sequence.  A synthesised
-        # frame is slightly softer than a real one, so |Laplacian| energy pulses at
-        # the SOURCE rate (25 Hz), selectively above the 24 Hz neighbour.
-        # When 25 Hz is a miniGOP harmonic, compare it with the lower harmonic
-        # (fps/miniGOP) to tell "encoder QP period" apart from "interpolation on
-        # top of that period".
-        harm_step = fps / res.mini_gop if res.mini_gop >= 2 else 0.0
-        pkt_lower = res.pkt_fft_snr.get(round(harm_step, 3), 0.0) if harm_step else 0.0
-        if not pkt_lower and harm_step:
-            # Probe keys are rounded display rates; fall back to a near match.
-            for k, v in res.pkt_fft_snr.items():
-                if abs(k - harm_step) < 0.05:
-                    pkt_lower = v
-                    break
-        pkt_ratio = pkt25 / pkt_lower if pkt_lower > 0 else 0.0
-        sharp_hits, sharp_snr, sharp_sel = _sharpness_cadence(
-            res.scenes, fps=fps, mini_gop=res.mini_gop, packet_harmonic_ratio=pkt_ratio
+        # interpolation leaves no holds.  A synthesised frame is slightly softer
+        # than a real one, so |Laplacian| energy pulses at the SOURCE rate
+        # (25 Hz).  It is only accepted as interpolation evidence when the
+        # temporal MAE sequence is symmetric AND the encoder's even/odd offset
+        # layer contrast is weak; packet-spectrum ratios above the fundamental
+        # no longer waive the harmonic objection by themselves.
+        sharp_policy = _sharpness_evidence_policy(
+            res.scenes,
+            fps=fps,
+            mini_gop=res.mini_gop,
+            pure_scenes=pure_scenes,
+            mae_sym=mae_sym,
         )
+        raw_hits = int(sharp_policy["raw_hits"])
+        sharp_hits = int(sharp_policy["hits"])
+        sharp_snr = float(sharp_policy["raw_snr"])
+        sharp_sel = float(sharp_policy["raw_sel"])
         if sharp_hits >= 2:
-            pkt25_independent = pkt25 > 8.0 and not _gop_harmonic_index(25.0, fps, res.mini_gop)
-            # Symmetric MAE plus no holds is expected for smooth interpolation; it
-            # must not veto the cadence, only lower how strongly we word it.
-            clean_mae = bool(pure_scenes and mae_sym)
+            pkt25_independent = pkt25 > 8.0 and not sharp_policy["harmonic"]
+            clean_mae = bool(sharp_policy["mae_symmetric"])
             res.suspected_source_fps = 25.0
             res.verdict_code = "interp"
             res.verdict_title = "疑似非原生 50 fps：25 fps 插帧（补帧）至 50 fps"
@@ -1577,17 +1720,15 @@ def _decide_verdict(res: AnalysisResult) -> None:
                 parts.append(f"数据包 25 Hz FFT 在非 GOP 频率形成独立尖峰（SNR = {pkt25:.2f}x）")
             if res.mini_gop >= 2:
                 step = fps / res.mini_gop
-                harm25 = _gop_harmonic_index(25.0, fps, res.mini_gop)
+                harm25 = int(sharp_policy["harmonic"])
                 if harm25:
-                    # 25 Hz sits on a GOP harmonic (e.g. 50 fps + miniGOP=4 ->
-                    # 12.5 Hz step, 25 Hz is the 2nd harmonic).  The cadence only
-                    # survived because the packet spectrum put 25 Hz far above
-                    # that harmonic family; say exactly that instead of claiming
-                    # it is off-harmonic.
                     parts.append(
                         f"miniGOP={res.mini_gop} 的谐波间距为 {step:.2f} Hz，25 Hz 恰为第 {harm25} 次谐波；"
-                        f"但数据包频谱中 25 Hz 是低次谐波（{step:.2f} Hz）的 "
-                        f"{pkt_ratio:.1f}×，插帧能量叠加在编码器周期之上，故仍判为补帧而非纯编码器周期"
+                        f"但 even/odd offset 层的包大小中位对比仅 "
+                        f"{sharp_policy['layer_packet_contrast']:.2f}×（<{LAYER_PACKET_CONTRAST_STRONG:g}×），"
+                        "不足以单独产生该周期；"
+                        f"同时 {len(sym_scenes)}/{n_pure} 个纯动态段 MAE 偶/奇对称"
+                        f"（中位 SNR {med_mae_25:.2f}x），仍支持平滑插帧而非纯编码器层级"
                     )
                 else:
                     parts.append(
@@ -1599,6 +1740,52 @@ def _decide_verdict(res: AnalysisResult) -> None:
                 "建议抽查高运动段落的物体边缘是否有拖影或果冻伪影。"
             )
             return
+
+        if raw_hits >= 2 and sharp_policy["evidence_veto"]:
+            # A strong even/odd layer contrast + symmetric MAE is the classic
+            # encoder QP/B-frame pattern (native-like); the existing flow below
+            # already handles the clean-pixel cases.  Everything else with a
+            # raw cadence is ambiguous and must NOT fall through to "native".
+            clean_layered = (
+                bool(sharp_policy["harmonic"])
+                and bool(sharp_policy["strong_layer"])
+                and bool(sharp_policy["mae_symmetric"])
+            )
+            if not clean_layered:
+                res.verdict_code = "uncertain"
+                res.verdict_confidence = "中"
+                if sharp_policy["strong_layer"]:
+                    res.verdict_title = (
+                        f"25 Hz 锐度峰与 miniGOP={res.mini_gop} 编码层级混杂，无法确认插帧（50 fps，需人工复核）"
+                    )
+                else:
+                    res.verdict_title = "25 Hz 锐度峰存在，但帧间运动量不对称，无法确认插帧（50 fps，需人工复核）"
+                bits = [
+                    f"抽样 {len(res.scenes)} 段中有 {raw_hits} 段在 25 Hz 出现选择性锐度峰"
+                    f"（SNR 中位 {sharp_snr:.2f}x、对 24 Hz 选择性 {sharp_sel:.1f}×）"
+                ]
+                if sharp_policy["harmonic"]:
+                    bits.append(
+                        f"25 Hz 是 miniGOP={res.mini_gop} 的第 {int(sharp_policy['harmonic'])} 次谐波"
+                        + (
+                            f"，even/odd offset 层包大小中位对比 {sharp_policy['layer_packet_contrast']:.1f}×，"
+                            "强 QP/B 帧层级本身即可产生同样的 25 Hz 交替"
+                            if sharp_policy["strong_layer"]
+                            else ""
+                        )
+                    )
+                if not sharp_policy["mae_symmetric"]:
+                    bits.append(
+                        f"但纯动态段仅 {len(sym_scenes)}/{n_pure} 段 MAE 偶/奇对称，"
+                        "帧间运动量明显不对称，不符合平滑插帧应有的对称运动特征"
+                    )
+                bits.append("现有统计无法把插帧与编码层级分开，需人工复核")
+                res.verdict_explanation = "；".join(bits) + "。"
+                res.verdict_caveat = (
+                    "不排除高运动段存在拖影/果冻等可直接辨认的插帧伪影，也不排除原生高帧率叠加了编码层级；"
+                    "建议人工抽查高运动画面边缘，或确认片源制作/转播格式。"
+                )
+                return
 
         # Fast mode never decodes pixels.  A weak-but-real packet suspicion below the
         # strong alarm gate must not be presented as a confident native verdict.
@@ -1755,6 +1942,10 @@ def analyze_video(
     r_fps = float(r_fps_frac) if r_fps_frac is not None else parse_frac(r_fps_str)
     avg_fps = parse_frac(avg_fps_str)
     duration = float(fmt.get("duration") or vs.get("duration") or 0.0)
+    try:
+        container_start_time = float(fmt.get("start_time") or 0.0)
+    except (TypeError, ValueError):
+        container_start_time = 0.0
     file_size_mb = float(fmt.get("size") or os.path.getsize(path)) / (1024.0 * 1024.0)
     br = float(vs.get("bit_rate") or fmt.get("bit_rate") or 0.0) / 1e6
     width = int(vs.get("width") or 0)
@@ -1988,6 +2179,7 @@ def analyze_video(
                 sc = _analyze_scene_pixels(
                     ffmpeg, path, f0, fps_nom, width, height,
                     kf_frames, pkts_by_f, mini_gop, dur_sec=scene_dur_sec,
+                    kf_pts=kf_pts, container_start_time=container_start_time,
                 )
                 res.scenes.append(sc)
             except Exception:
@@ -2218,16 +2410,13 @@ def _chart_observations(res: AnalysisResult) -> list[str]:
     return obs
 
 
-SCENE_EVIDENCE_THRESHOLD = 3.5
-SCENE_EVIDENCE_SELECTIVITY = 1.8
-
-
 def _scene_evidence_series(res: AnalysisResult) -> dict:
     """Per-scene sharpness/HF SNR series behind the pixel-evidence chart.
 
     Shared by the GUI chart and the written 判读 (Markdown + HTML) so a red bar
     always means the same hit test the verdict counted: source probe >= 3.5x
-    and >= 1.8x the neighbouring probe, with the miniGOP harmonic veto.
+    and >= 1.8x the neighbouring probe, after the shared evidence policy
+    (harmonic / strong offset layer / MAE asymmetry) has approved it.
     """
     scenes = list(getattr(res, "scenes", None) or [])
     src = float(getattr(res, "suspected_source_fps", 0.0) or 25.0)
@@ -2240,36 +2429,25 @@ def _scene_evidence_series(res: AnalysisResult) -> dict:
 
     fps_nom = float(getattr(res, "fps_nom", 0.0) or 0.0)
     mini_gop = int(getattr(res, "mini_gop", 0) or 0)
-    pkt = getattr(res, "pkt_fft_snr", None) or {}
-    harmonic = _gop_harmonic_index(src, fps_nom, mini_gop) if fps_nom > 0 else 0
-    harm_step = fps_nom / mini_gop if mini_gop >= 2 else 0.0
-    lower_hz, lower = 0.0, 0.0
-    if harm_step:
-        exact = [k for k in pkt if abs(k - harm_step) < 0.05]
-        if exact:
-            lower_hz = exact[0]
-        else:
-            below = [k for k in pkt if k <= harm_step]
-            if below:
-                lower_hz = max(below)
-        if lower_hz:
-            lower = pkt.get(lower_hz, 0.0)
-    pkt_ratio = pkt.get(src, 0.0) / lower if lower > 0 else 0.0
-    harmonic_veto = bool(harmonic) and (pkt_ratio < 2.0 if lower > 0 else True)
-    veto_note = ""
-    if harmonic_veto:
-        if lower > 0:
-            veto_note = (
-                f"{src:g} Hz 是 miniGOP={mini_gop} 的第 {harmonic} 次谐波，"
-                f"且包频谱仅为 {lower_hz:g} Hz 的 {pkt_ratio:.2f}×（<2×），按编码器周期排除"
-            )
-        else:
-            # Fundamental below the lowest probed bin: state the harmonic
-            # fact alone instead of inventing a 0.00x ratio.
-            veto_note = (
-                f"{src:g} Hz 是 miniGOP={mini_gop} 的第 {harmonic} 次谐波"
-                f"（基频 {harm_step:g} Hz 低于包频谱最低探针），按编码器周期排除"
-            )
+    # The chart only describes the 25 Hz (smooth-interpolation) evidence path.
+    # Other suspected source rates still show raw 25 Hz vs 24 Hz bars but are
+    # not governed by this gate.
+    if abs(src - 25.0) < 0.5:
+        policy = _sharpness_evidence_policy(scenes, fps=fps_nom, mini_gop=mini_gop)
+        harmonic = int(policy["harmonic"])
+        evidence_veto = bool(policy["evidence_veto"])
+        veto_note = str(policy["veto_note"])
+        mae_symmetric = bool(policy["mae_symmetric"])
+        layer_ratio = float(policy["layer_packet_contrast"])
+        strong_layer = bool(policy["strong_layer"])
+    else:
+        harmonic = 0
+        evidence_veto = False
+        veto_note = ""
+        mae_symmetric = True
+        layer_ratio = 1.0
+        strong_layer = False
+    harmonic_veto = bool(harmonic and evidence_veto)
 
     labels: list[str] = []
     src_vals: list[float] = []
@@ -2290,7 +2468,7 @@ def _scene_evidence_series(res: AnalysisResult) -> dict:
         src_vals.append(sv)
         rival_vals.append(rv)
         hits.append(
-            (not harmonic_veto)
+            (not evidence_veto)
             and sv >= SCENE_EVIDENCE_THRESHOLD
             and sv >= rv * SCENE_EVIDENCE_SELECTIVITY
         )
@@ -2303,7 +2481,12 @@ def _scene_evidence_series(res: AnalysisResult) -> dict:
         "rival_hz": rival,
         "threshold": SCENE_EVIDENCE_THRESHOLD,
         "selectivity": SCENE_EVIDENCE_SELECTIVITY,
+        "evidence_veto": evidence_veto,
         "harmonic_veto": harmonic_veto,
+        "harmonic_relaxed": bool(harmonic and not evidence_veto),
+        "mae_symmetric": mae_symmetric,
+        "layer_packet_contrast": layer_ratio,
+        "strong_layer": strong_layer,
         "veto_note": veto_note,
     }
 
@@ -2336,7 +2519,7 @@ def _scene_evidence_observations(res: AnalysisResult) -> list[str]:
     below: list[str] = []
     unselective: list[str] = []
     for i, lab in enumerate(labels):
-        if hits[i] or ev["harmonic_veto"]:
+        if hits[i] or ev["evidence_veto"]:
             continue
         sv, rv = src_vals[i], rival_vals[i]
         if sv < thr:
@@ -2356,17 +2539,25 @@ def _scene_evidence_observations(res: AnalysisResult) -> list[str]:
         data += "；未命中——" + "；".join(miss_bits)
     data += "。"
 
-    if ev["harmonic_veto"]:
+    if ev["evidence_veto"]:
         data = f"- **本例**：{n} 段均被排除，不纳入命中统计。"
         judge = (
-            f"**判读**：{ev['veto_note']}，本图不提供源帧率锐度周期证据。"
+            f"**判读**：{ev['veto_note']}，本图不提供可靠的插帧锐度周期证据。"
         )
     elif abs(src_hz - 25.0) < 0.5:
         if n_hit >= 2:
-            judge = (
-                "**判读**：达到“≥ 2 段命中”的锐度周期判据。锐度周期是 25 fps 插帧的间接证据，"
-                "不能单独证明帧由插值生成；需结合 MAE、重复帧与关键帧相位，并人工复核高运动段边缘。"
-            )
+            if ev.get("harmonic_relaxed"):
+                judge = (
+                    "**判读**：达到“≥ 2 段命中”的锐度周期判据。25 Hz 虽与 miniGOP 谐波重合，"
+                    f"但 even/odd offset 层的包大小对比仅 {ev.get('layer_packet_contrast', 1.0):.2f}×，"
+                    "且抽样段 MAE 偶/奇对称，保留为平滑插帧的间接证据；"
+                    "不能单独证明帧由插值生成，需人工复核高运动段边缘。"
+                )
+            else:
+                judge = (
+                    "**判读**：达到“≥ 2 段命中”的锐度周期判据。锐度周期是 25 fps 插帧的间接证据，"
+                    "不能单独证明帧由插值生成；需结合 MAE、重复帧与关键帧相位，并人工复核高运动段边缘。"
+                )
         elif n_hit == 1:
             judge = "**判读**：仅 1 段命中，未达“≥ 2 段命中”门槛，本图不构成插帧的锐度周期证据。"
         else:

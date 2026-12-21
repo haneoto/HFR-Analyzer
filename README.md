@@ -8,19 +8,19 @@
 
 **25 fps 插帧（补帧）至 60 fps**
 
-![25 fps 插帧（补帧）至 60 fps 的界面示例](doc/screenshots/1-25fps-to-60fps-interpolation.png)
+![25 fps 插帧（补帧）至 60 fps 的界面示例](doc/screenshots/1-25fps-to-60fps-interpolation-v1.0.6.png)
 
 **混合帧率（原生 50 fps 特征段 + 25 fps 重复帧段）**
 
-![混合帧率的界面示例](doc/screenshots/2-mixed-frame-rate.png)
+![混合帧率的界面示例](doc/screenshots/2-mixed-frame-rate-v1.0.6.png)
 
 **原生 50 fps**
 
-![原生 50 fps 的界面示例](doc/screenshots/3-native-50fps.png)
+![原生 50 fps 的界面示例](doc/screenshots/3-native-50fps-v1.0.6.png)
 
 **疑似非原生 50 fps：25 fps 插帧（补帧）至 50 fps**
 
-![疑似非原生 50 fps 的界面示例](doc/screenshots/4-25fps-to-50fps-interpolation.png)
+![疑似非原生 50 fps 的界面示例](doc/screenshots/4-25fps-to-50fps-interpolation-v1.0.6.png)
 
 ---
 

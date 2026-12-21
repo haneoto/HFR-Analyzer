@@ -9,7 +9,13 @@ import re
 from datetime import datetime
 from typing import Sequence
 
-from analyzer import AnalysisResult, _chart_observations, _scene_observations, format_ratio
+from analyzer import (
+    AnalysisResult,
+    _chart_observations,
+    _scene_evidence_observations,
+    _scene_observations,
+    format_ratio,
+)
 
 
 THEMES = {
@@ -156,6 +162,7 @@ def build_html_report(
     verdict_style: tuple[str, str, str] | None = None,
     app_version: str = "",
     generated_at: datetime | None = None,
+    scene_chart: tuple | None = None,
 ) -> str:
     """Build one standalone HTML document. Chart payloads are PNG bytes embedded as data URIs."""
     p = THEMES.get(theme, THEMES["dark"])
@@ -239,17 +246,18 @@ def build_html_report(
             "</section>"
         )
 
-    figures = []
-    for idx, item in enumerate(charts, 1):
+    def _figure_html(idx: int, item: tuple) -> str:
         caption, png = item[0], item[1]
         tip_text = _tip_plain(item[2]) if len(item) > 2 else ""
         tip_attr = f' data-tip="{html.escape(tip_text, quote=True)}"' if tip_text else ""
         b64 = base64.b64encode(png).decode("ascii")
-        figures.append(
+        return (
             f'<figure><img src="data:image/png;base64,{b64}" alt="{html.escape(caption)}"{tip_attr}>'
             f'<figcaption><span><span class="fig-no">图 {idx}</span>{html.escape(caption)}</span>'
             '<span class="tip-hint">悬停图片查看说明</span></figcaption></figure>'
         )
+
+    figures = [_figure_html(idx, item) for idx, item in enumerate(charts, 1)]
     charts_block = (
         '<section class="section"><div class="section-head"><h2>图表总览</h2></div>'
         f'<div class="charts-grid">{"".join(figures)}</div></section>'
@@ -300,15 +308,29 @@ def build_html_report(
                 "</tr>"
             )
         scene_obs = _scene_observations(res)
+        evidence_obs = _scene_evidence_observations(res)
+        evidence_block = ""
+        if scene_chart or evidence_obs:
+            evidence_figure = _figure_html(len(charts) + 1, scene_chart) if scene_chart else ""
+            evidence_block = (
+                '<div class="scene-evidence">'
+                '<div class="subhead"><h3>抽样场景像素证据</h3>'
+                '<span class="note">源帧率探针 vs 相邻探针 · 逐段 SNR</span></div>'
+                f'{evidence_figure}'
+                f'<ul class="obs small">{_bullets(evidence_obs)}</ul>'
+                '</div>'
+            )
         scene_block = (
             '<section class="card"><div class="section-head"><h2>动态片段像素抽检</h2>'
             f'<span class="note">{len(res.scenes)} 段 · 源频率 {html.escape(hz)} Hz</span></div>'
+            f'{evidence_block}'
             '<div class="table-wrap"><table><thead><tr>'
             f"{header_html}"
             "</tr></thead><tbody>"
             + "".join(rows)
             + "</tbody></table></div>"
-            f'<ul class="obs small">{_bullets(scene_obs)}</ul></section>'
+            f'<ul class="obs small">{_bullets(scene_obs)}</ul>'
+            "</section>"
         )
 
     return f"""<!DOCTYPE html>
@@ -355,6 +377,10 @@ h1{{font-size:25px;line-height:1.35;margin:0;word-break:break-all;}}
 .legend-desc{{font-size:12px;color:{p['muted']};}}
 .fineprint{{font-size:12px;color:{p['muted']};margin:12px 0 0;}}
 .charts-grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;}}
+ .scene-evidence{{margin-top:4px;margin-bottom:14px;}}
+.subhead{{display:flex;justify-content:space-between;align-items:baseline;gap:14px;margin-bottom:8px;}}
+.subhead h3{{margin:0;font-size:15px;}}
+.scene-evidence figure{{margin-top:4px;box-shadow:none;}}
 figure{{margin:0;background:{p['card']};border:1px solid {p['border']};border-radius:12px;overflow:hidden;box-shadow:{p['shadow']};}}
 figure img{{display:block;width:100%;height:auto;}}
 figcaption{{padding:9px 12px;border-top:1px solid {p['border']};color:{p['muted']};font-size:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;}}
@@ -367,7 +393,8 @@ figcaption{{padding:9px 12px;border-top:1px solid {p['border']};color:{p['muted'
 .judgement-tag{{flex:none;border:1px solid {p['judge_border']};border-radius:999px;padding:0 7px;font-size:11px;line-height:18px;margin-top:1px;color:{p['judge_fg']};}}
 .judgement-text{{min-width:0;}}
 code{{background:{p['code_bg']};color:{p['code_fg']};padding:1px 5px;border-radius:4px;font-family:Consolas,"Cascadia Mono",monospace;font-size:.92em;}}
-.table-wrap{{overflow-x:auto;}}
+ .scene-evidence + .table-wrap{{margin-top:14px;}}
+ .table-wrap{{overflow-x:auto;}}
 table{{width:100%;border-collapse:collapse;font-size:12.5px;min-width:820px;}}
 th{{text-align:left;color:{p['muted']};font-weight:600;background:{p['table_head']};padding:8px 10px;border-bottom:1px solid {p['border']};white-space:nowrap;}}
 th[data-tip]{{cursor:help;text-decoration:underline dotted;text-decoration-thickness:1px;text-underline-offset:4px;}}

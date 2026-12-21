@@ -1561,13 +1561,16 @@ def _decide_verdict(res: AnalysisResult) -> None:
             res.verdict_code = "interp"
             res.verdict_title = "疑似非原生 50 fps：25 fps 插帧（补帧）至 50 fps"
             res.verdict_confidence = "高" if (sharp_hits >= 3 and (pkt25_independent or sharp_snr >= 4.5)) else "中–高"
+            miss_n = len(res.scenes) - sharp_hits
+            miss_txt = f"；其余 {miss_n} 段未命中" if miss_n > 0 else "；全部抽样段命中"
             parts = [
-                f"抽样 {len(res.scenes)} 段中有 {sharp_hits} 段的空间锐度/高频能量锁定在 25 Hz"
-                f"（SNR 中位数 {sharp_snr:.2f}x，对相邻 24 Hz 探针的选择性 {sharp_sel:.1f}×）"
+                f"抽样 {len(res.scenes)} 段中有 {sharp_hits} 段达到 25 Hz 锐度周期判据"
+                f"（命中段 SNR 中位数 {sharp_snr:.2f}x、对相邻 24 Hz 探针的选择性中位数 "
+                f"{sharp_sel:.1f}×{miss_txt}）"
             ]
             if clean_mae:
                 parts.append(
-                    f"帧间运动量 MAE 偶/奇对称（中位 SNR {med_mae_25:.2f}x）、无像素保持，"
+                    f"帧间运动量 MAE 偶/奇对称（纯动态段中位 SNR {med_mae_25:.2f}x）、无像素保持，"
                     "符合平滑插帧而非重复帧：插帧会生成中间帧，因此不产生重复帧，但会留下源帧率的锐度周期"
                 )
             if pkt25_independent:
@@ -2215,6 +2218,167 @@ def _chart_observations(res: AnalysisResult) -> list[str]:
     return obs
 
 
+SCENE_EVIDENCE_THRESHOLD = 3.5
+SCENE_EVIDENCE_SELECTIVITY = 1.8
+
+
+def _scene_evidence_series(res: AnalysisResult) -> dict:
+    """Per-scene sharpness/HF SNR series behind the pixel-evidence chart.
+
+    Shared by the GUI chart and the written 判读 (Markdown + HTML) so a red bar
+    always means the same hit test the verdict counted: source probe >= 3.5x
+    and >= 1.8x the neighbouring probe, with the miniGOP harmonic veto.
+    """
+    scenes = list(getattr(res, "scenes", None) or [])
+    src = float(getattr(res, "suspected_source_fps", 0.0) or 25.0)
+    if abs(src - 24.0) < 0.5:
+        rival, src_field, rival_field = 25.0, "24", "25"
+    elif abs(src - 30.0) < 0.5:
+        rival, src_field, rival_field = 25.0, "30", "25"
+    else:
+        rival, src_field, rival_field = 24.0, "25", "24"
+
+    fps_nom = float(getattr(res, "fps_nom", 0.0) or 0.0)
+    mini_gop = int(getattr(res, "mini_gop", 0) or 0)
+    pkt = getattr(res, "pkt_fft_snr", None) or {}
+    harmonic = _gop_harmonic_index(src, fps_nom, mini_gop) if fps_nom > 0 else 0
+    harm_step = fps_nom / mini_gop if mini_gop >= 2 else 0.0
+    lower_hz, lower = 0.0, 0.0
+    if harm_step:
+        exact = [k for k in pkt if abs(k - harm_step) < 0.05]
+        if exact:
+            lower_hz = exact[0]
+        else:
+            below = [k for k in pkt if k <= harm_step]
+            if below:
+                lower_hz = max(below)
+        if lower_hz:
+            lower = pkt.get(lower_hz, 0.0)
+    pkt_ratio = pkt.get(src, 0.0) / lower if lower > 0 else 0.0
+    harmonic_veto = bool(harmonic) and (pkt_ratio < 2.0 if lower > 0 else True)
+    veto_note = ""
+    if harmonic_veto:
+        if lower > 0:
+            veto_note = (
+                f"{src:g} Hz 是 miniGOP={mini_gop} 的第 {harmonic} 次谐波，"
+                f"且包频谱仅为 {lower_hz:g} Hz 的 {pkt_ratio:.2f}×（<2×），按编码器周期排除"
+            )
+        else:
+            # Fundamental below the lowest probed bin: state the harmonic
+            # fact alone instead of inventing a 0.00x ratio.
+            veto_note = (
+                f"{src:g} Hz 是 miniGOP={mini_gop} 的第 {harmonic} 次谐波"
+                f"（基频 {harm_step:g} Hz 低于包频谱最低探针），按编码器周期排除"
+            )
+
+    labels: list[str] = []
+    src_vals: list[float] = []
+    rival_vals: list[float] = []
+    hits: list[bool] = []
+    for s in scenes:
+        mm, ss = divmod(int(s.start_sec), 60)
+        labels.append(f"{mm:02d}:{ss:02d}")
+        sv = max(
+            float(getattr(s, f"fft_sharp_{src_field}", 0.0) or 0.0),
+            float(getattr(s, f"fft_hf_{src_field}", 0.0) or 0.0),
+        )
+        rv = max(
+            float(getattr(s, f"fft_sharp_{rival_field}", 0.0) or 0.0),
+            float(getattr(s, f"fft_hf_{rival_field}", 0.0) or 0.0),
+            float(getattr(s, "fft_sharp_30", 0.0) or 0.0) if src_field == "25" else 0.0,
+        )
+        src_vals.append(sv)
+        rival_vals.append(rv)
+        hits.append(
+            (not harmonic_veto)
+            and sv >= SCENE_EVIDENCE_THRESHOLD
+            and sv >= rv * SCENE_EVIDENCE_SELECTIVITY
+        )
+    return {
+        "labels": labels,
+        "src_vals": src_vals,
+        "rival_vals": rival_vals,
+        "hits": hits,
+        "src_hz": src,
+        "rival_hz": rival,
+        "threshold": SCENE_EVIDENCE_THRESHOLD,
+        "selectivity": SCENE_EVIDENCE_SELECTIVITY,
+        "harmonic_veto": harmonic_veto,
+        "veto_note": veto_note,
+    }
+
+
+def _scene_evidence_observations(res: AnalysisResult) -> list[str]:
+    """Visible 判读 text for the 抽样场景像素证据 chart (Markdown + HTML)."""
+    ev = _scene_evidence_series(res)
+    labels = ev["labels"]
+    if not labels:
+        return []
+    src_vals, rival_vals, hits = ev["src_vals"], ev["rival_vals"], ev["hits"]
+    n = len(labels)
+    n_hit = sum(1 for h in hits if h)
+    src_hz, rival_hz = ev["src_hz"], ev["rival_hz"]
+    thr, sel = ev["threshold"], ev["selectivity"]
+
+    guide = (
+        f"- **抽样场景像素证据图**：每段两根柱——彩色柱是源帧率探针 {src_hz:g} Hz 的 SNR"
+        f"（空间锐度与高频能量取较大者），灰柱是相邻探针 {rival_hz:g} Hz 的 SNR；"
+        f"黄虚线为 {thr:g}x 阈值。**红柱 = 命中**（≥ {thr:g}x 且 ≥ 灰柱 {sel:g}×），"
+        f"**蓝柱 = 未命中**（低于阈值，或过阈值但未拉开选择性差距，后者柱顶有橙色点线），"
+        "柱顶“↑”表示实际值超出纵轴被截断。"
+    )
+
+    hit_detail = "、".join(
+        f"{lab}（{src_vals[i]:.2f}x vs {rival_vals[i]:.2f}x）"
+        for i, lab in enumerate(labels)
+        if hits[i]
+    )
+    below: list[str] = []
+    unselective: list[str] = []
+    for i, lab in enumerate(labels):
+        if hits[i] or ev["harmonic_veto"]:
+            continue
+        sv, rv = src_vals[i], rival_vals[i]
+        if sv < thr:
+            below.append(f"{lab}（{sv:.2f}x）")
+        else:
+            unselective.append(f"{lab}（{sv:.2f}x vs {rv:.2f}x，仅 {sv / max(rv, 1e-9):.2f}×）")
+    miss_bits: list[str] = []
+    if below:
+        miss_bits.append(f"低于 {thr:g}x：{'、'.join(below)}")
+    if unselective:
+        miss_bits.append(f"过阈值但选择性不足（< 灰柱 {sel:g}×）：{'、'.join(unselective)}")
+
+    data = f"- **本例**：{n} 段中 {n_hit} 段命中"
+    if hit_detail:
+        data += f"：{hit_detail}"
+    if miss_bits:
+        data += "；未命中——" + "；".join(miss_bits)
+    data += "。"
+
+    if ev["harmonic_veto"]:
+        data = f"- **本例**：{n} 段均被排除，不纳入命中统计。"
+        judge = (
+            f"**判读**：{ev['veto_note']}，本图不提供源帧率锐度周期证据。"
+        )
+    elif abs(src_hz - 25.0) < 0.5:
+        if n_hit >= 2:
+            judge = (
+                "**判读**：达到“≥ 2 段命中”的锐度周期判据。锐度周期是 25 fps 插帧的间接证据，"
+                "不能单独证明帧由插值生成；需结合 MAE、重复帧与关键帧相位，并人工复核高运动段边缘。"
+            )
+        elif n_hit == 1:
+            judge = "**判读**：仅 1 段命中，未达“≥ 2 段命中”门槛，本图不构成插帧的锐度周期证据。"
+        else:
+            judge = "**判读**：0 段命中，未见 25 Hz 选择性锐度周期，本图不提供插帧的锐度周期证据。"
+    else:
+        judge = (
+            f"**判读**：本图仅展示 {src_hz:g} Hz 与相邻探针的 SNR 对比；"
+            "该源帧率分支不以此图命中与否为判据，结论见结论卡与其余判读。"
+        )
+    return [guide, data + judge]
+
+
 def _scene_observations(res: AnalysisResult) -> list[str]:
     """Summarize and interpret the sampled-scene pixel analysis."""
     if not res.scenes:
@@ -2253,12 +2417,12 @@ def _scene_observations(res: AnalysisResult) -> list[str]:
         )
     if med_mae >= 2.5:
         fft_hint = (
-            f"像素 FFT：{hz:g} Hz 的 MAE SNR 中位数 {med_mae:.2f}x（≥ 2.5x），有明显谱峰，"
+            f"全部 {n} 段像素 FFT：{hz:g} Hz 的 MAE SNR 中位数 {med_mae:.2f}x（≥ 2.5x），有明显谱峰，"
             "提示存在该频率节奏，需排除转场/频闪。"
         )
     else:
         fft_hint = (
-            f"像素 FFT：{hz:g} Hz 的 MAE SNR 中位数 {med_mae:.2f}x（< 2.5x），"
+            f"全部 {n} 段像素 FFT：{hz:g} Hz 的 MAE SNR 中位数 {med_mae:.2f}x（< 2.5x），"
             "无明显谱峰，未见稳定运动节奏。"
         )
     return [
@@ -2342,6 +2506,12 @@ def format_markdown_report(res: AnalysisResult) -> str:
         lines += [
             "",
             "## 4. 动态片段像素抽检",
+        ]
+        evidence_obs = _scene_evidence_observations(res)
+        if evidence_obs:
+            lines += ["", "### 抽样场景像素证据", "", *evidence_obs]
+        lines += [
+            "",
             f"| 时间点 | 近零帧差 (`<0.05`) | 包大小偶/奇比 | `MAE` 偶/奇比 | `Lap diff` 偶/奇比 | `Lin-res` 偶/奇比 | `MAE {hz}Hz` | 锐度偶/奇比 | 锐度 `{hz}Hz` |",
             "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]

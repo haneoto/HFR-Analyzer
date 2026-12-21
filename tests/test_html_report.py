@@ -121,6 +121,57 @@ class HtmlReportTests(unittest.TestCase):
         self.assertNotIn("四张图表已内嵌", doc)
         self.assertNotIn("现场渲染并内嵌", doc)
 
+    def test_scene_chart_sits_above_table_in_scene_section_with_judgement(self):
+        old_chart = html_report._chart_observations
+        old_scene = html_report._scene_observations
+        html_report._chart_observations = lambda res: ["- 图表判读"]
+        html_report._scene_observations = lambda res: ["- 抽检汇总 测试"]
+        try:
+            doc = html_report.build_html_report(
+                self._result(),
+                [
+                    ("图表一", b"\x89PNG-one"),
+                    ("图表二", b"\x89PNG-two"),
+                    ("图表三", b"\x89PNG-three"),
+                    ("图表四", b"\x89PNG-four"),
+                ],
+                theme="dark",
+                app_version="test",
+                scene_chart=("抽样场景像素证据", b"\x89PNG-scene", "<b>柱义</b>"),
+            )
+        finally:
+            html_report._chart_observations = old_chart
+            html_report._scene_observations = old_scene
+
+        self.assertEqual(doc.count("data:image/png;base64,"), 5)
+        grid_start = doc.index('<div class="charts-grid">')
+        grid_end = doc.index("</section>", grid_start)
+        grid = doc[grid_start:grid_end]
+        self.assertEqual(grid.count("<figure>"), 4)
+        self.assertNotIn("抽样场景像素证据", grid)
+
+        scene_start = doc.index("<h2>动态片段像素抽检</h2>")
+        scene_end = doc.index("</section>", scene_start)
+        scene_html = doc[scene_start:scene_end]
+        self.assertNotIn("charts-grid", scene_html)
+        self.assertIn("<h3>抽样场景像素证据</h3>", scene_html)
+        self.assertNotIn("抽样场景像素证据判读", scene_html)
+        self.assertNotIn("抽样场景像素证据图判读", scene_html)
+        self.assertIn(
+            '<figcaption><span><span class="fig-no">图 5</span>抽样场景像素证据</span>',
+            scene_html,
+        )
+        self.assertEqual(scene_html.count("<figure>"), 1)
+        self.assertIn('data-tip="柱义"', scene_html)
+        fig_at = scene_html.index("<figure>")
+        table_at = scene_html.index('<div class="table-wrap">')
+        self.assertLess(fig_at, table_at)
+        self.assertLess(scene_html.index("本例"), table_at)
+        self.assertLess(table_at, scene_html.index("抽检汇总 测试"))
+        self.assertGreater(scene_html.index("本例"), fig_at)
+        self.assertIn('<span class="judgement-tag">判读</span>', scene_html[fig_at:])
+        self.assertIn(".scene-evidence figure{margin-top:4px;box-shadow:none;}", doc)
+
 
 if __name__ == "__main__":
     unittest.main()

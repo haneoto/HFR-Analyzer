@@ -508,6 +508,9 @@ class NtscPixelHoldTests(unittest.TestCase):
         self.assertEqual(res.suspected_source_fps, 25.0)
         self.assertIn("25 fps 插帧", res.verdict_title)
         self.assertIn("锐度", res.verdict_explanation)
+        self.assertIn("命中段 SNR 中位数", res.verdict_explanation)
+        self.assertIn("其余 3 段未命中", res.verdict_explanation)
+        self.assertIn("纯动态段中位 SNR", res.verdict_explanation)
         self.assertIn("不落在其谐波上", res.verdict_explanation)
         self.assertIn("拖影", res.verdict_caveat)
 
@@ -771,6 +774,83 @@ class NtscReportTests(unittest.TestCase):
         doc = html_report.build_html_report(res, [], theme="dark", app_version="test")
         self.assertIn("59.94 fps", doc)
         self.assertIn("2:3 下拉保持", doc)
+
+
+class SceneEvidenceReportTests(unittest.TestCase):
+    """The 抽样场景像素证据 chart, its 判读 text and the shared hit test."""
+
+    @staticmethod
+    def _scene(i: int, sharp25: float, hf25: float, sharp24: float, hf24: float):
+        s = scene(start_sec=float(i * 60))
+        s.fft_sharp_25, s.fft_hf_25 = sharp25, hf25
+        s.fft_sharp_24, s.fft_hf_24 = sharp24, hf24
+        s.fft_sharp_30 = s.fft_hf_30 = 0.0
+        return s
+
+    def _result(self):
+        scenes = [
+            self._scene(0, 4.4, 4.2, 1.1, 1.0),  # hit: >= 3.5 and >= 1.8 x the neighbour
+            self._scene(1, 1.0, 1.0, 0.9, 1.0),  # below the 3.5x threshold
+            self._scene(2, 4.3, 4.2, 3.9, 3.8),  # above 3.5x but only 1.10x selective
+        ]
+        res = make_result(fps=50.0, scenes=scenes, cuts=120)
+        res.mini_gop = 3  # 25 Hz is off-harmonic for miniGOP=3 at 50 fps
+        res.pkt_fft_snr = {25.0: 30.0}
+        res.suspected_source_fps = 25.0
+        return res
+
+    def test_shared_series_matches_the_chart_hit_test(self):
+        ev = analyzer._scene_evidence_series(self._result())
+        self.assertEqual(ev["labels"], ["00:00", "01:00", "02:00"])
+        self.assertEqual(ev["src_hz"], 25.0)
+        self.assertEqual(ev["rival_hz"], 24.0)
+        self.assertEqual(ev["hits"], [True, False, False])
+        self.assertFalse(ev["harmonic_veto"])
+        self.assertEqual(ev["src_vals"], [4.4, 1.0, 4.3])
+        self.assertEqual(ev["rival_vals"], [1.1, 1.0, 3.9])
+
+    def test_judgement_names_every_hit_and_miss_reason(self):
+        text = "\n".join(analyzer._scene_evidence_observations(self._result()))
+        self.assertIn("红柱 = 命中", text)
+        self.assertIn("蓝柱 = 未命中", text)
+        self.assertIn("3 段中 1 段命中", text)
+        self.assertIn("00:00（4.40x vs 1.10x）", text)
+        self.assertIn("低于 3.5x：01:00（1.00x）", text)
+        self.assertIn("过阈值但选择性不足", text)
+        self.assertIn("02:00（4.30x vs 3.90x，仅 1.10×）", text)
+        self.assertIn("仅 1 段命中", text)
+
+    def test_two_hits_reach_the_sharpness_cadence_criterion(self):
+        res = self._result()
+        res.scenes.append(self._scene(3, 5.0, 4.0, 1.0, 1.0))
+        text = "\n".join(analyzer._scene_evidence_observations(res))
+        self.assertIn("4 段中 2 段命中", text)
+        self.assertIn("达到“≥ 2 段命中”的锐度周期判据", text)
+
+    def test_gop_harmonic_veto_marks_every_scene_as_not_hit(self):
+        res = self._result()
+        res.mini_gop = 4
+        res.pkt_fft_snr = {25.0: 3.0, 12.5: 15.0}  # 25/12.5 = 0.20 < 2 -> encoder period
+        ev = analyzer._scene_evidence_series(res)
+        self.assertTrue(ev["harmonic_veto"])
+        self.assertEqual(ev["hits"], [False, False, False])
+        self.assertIn("第 2 次谐波", ev["veto_note"])
+        text = "\n".join(analyzer._scene_evidence_observations(res))
+        self.assertIn("3 段均被排除，不纳入命中统计", text)
+        self.assertNotIn("不计命中", text)
+        self.assertNotIn("0 段命中", text)
+        self.assertIn("按编码器周期排除", text)
+
+    def test_markdown_report_carries_the_chart_judgement(self):
+        md = analyzer.format_markdown_report(self._result())
+        self.assertIn("### 抽样场景像素证据", md)
+        self.assertNotIn("### 抽样场景像素证据判读", md)
+        self.assertNotIn("### 抽样场景像素证据图判读", md)
+        self.assertIn("每段两根柱", md)
+        self.assertIn("3 段中 1 段命中", md)
+        heading_at = md.index("### 抽样场景像素证据")
+        table_at = md.index("| 时间点 |")
+        self.assertLess(heading_at, table_at)
 
 
 if __name__ == "__main__":

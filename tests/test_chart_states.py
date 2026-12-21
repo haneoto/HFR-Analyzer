@@ -335,5 +335,455 @@ class ChartNoticeTests(unittest.TestCase):
         self.assertIn("抽样场景详情", win.chart_notice.text())
 
 
+class ChartPngLayoutTests(unittest.TestCase):
+    """PNG export: compact 2x2 overview grid + full-width scene evidence chart."""
+
+    def _window(self):
+        return ChartNoticeTests._window(self)
+
+    @staticmethod
+    def _result(scenes):
+        from test_ntsc_rates import make_result
+
+        res = make_result(fps=50.0, scenes=scenes, cuts=120)
+        res.suspected_source_fps = 25.0
+        res.mini_gop = 3  # 25 Hz is off-harmonic for miniGOP=3 at 50 fps
+        res.pkt_fft_snr = {25.0: 30.0}
+        return res
+
+    def test_compact_rows_and_full_width_scene_chart(self):
+        from test_ntsc_rates import scene
+
+        win, app = self._window()
+        scenes = [scene(start_sec=float(i * 60)) for i in range(3)]
+        res = self._result(scenes)
+        win.current_result = res
+        win.current_path = res.path
+        win._refresh_scene_chart()
+        app.processEvents()
+
+        seen = []
+        original = win._build_scene_chart
+
+        def spy(w, h):
+            seen.append((w, h))
+            return original(w, h)
+
+        win._build_scene_chart = spy
+        widths_before = [c.width() for c in (win.mod_chart, win.r_chart, win.fft_chart, win.tl_chart)]
+        img = win.render_chart_image(1.0)
+        self.assertIsNotNone(img)
+
+        overview = [win.mod_chart, win.r_chart, win.fft_chart, win.tl_chart]
+        rows = [overview[:2], overview[2:]]
+        gap = 12
+        row_heights = [max(c.height() for c in row) for row in rows]
+        content_w = (max(max(c.width() for c in overview) * 2 + gap,
+                         win.verdict_card.width()) - gap) // 2 * 2 + gap
+        self.assertEqual(img.width(), 18 * 2 + content_w)
+        compact_h = (
+            18 * 2 + 54 + win.verdict_card.height() + gap
+            + sum(row_heights) + gap * (len(rows) - 1) + gap + 320
+        )
+        self.assertEqual(img.height(), compact_h)
+        # The scene chart is rebuilt at the report width instead of reusing
+        # the 640x480 default of the never-visited "抽样场景详情" tab.
+        self.assertEqual(seen, [(content_w, 320)])
+        self.assertGreater(content_w, win.scene_chart.width())
+        # Cards share the same left/right border: verdict, both chart rows
+        # and the scene chart all span the full content width.
+        bg = img.pixelColor(0, 0)
+        verdict_mid = 18 + 54 + win.verdict_card.height() // 2
+        row_top = 18 + 54 + win.verdict_card.height() + gap
+        mids = [verdict_mid, row_top + row_heights[0] // 2,
+                row_top + row_heights[0] + gap + row_heights[1] // 2,
+                compact_h - 18 - 320 // 2]
+        edges = []
+        for mid in mids:
+            xs = [x for x in range(img.width()) if img.pixelColor(x, mid) != bg]
+            edges.append((xs[0], xs[-1]))
+        self.assertEqual(len(set(edges)), 1, edges)
+        self.assertEqual(edges[0], (18, 18 + content_w - 1))
+        # Restored after the temporary render-time widening.
+        self.assertEqual([c.width() for c in overview], widths_before)
+        self.assertGreater(content_w, max(widths_before) * 2 + gap)
+
+    def test_no_scene_chart_when_pixel_scenes_missing(self):
+        win, app = self._window()
+        res = self._result([])
+        win.current_result = res
+        win.current_path = res.path
+        win._refresh_scene_chart()
+        app.processEvents()
+        img = win.render_chart_image(1.0)
+        self.assertIsNotNone(img)
+        overview = [win.mod_chart, win.r_chart, win.fft_chart, win.tl_chart]
+        rows = [overview[:2], overview[2:]]
+        gap = 12
+        compact_h = (
+            18 * 2 + 54 + win.verdict_card.height() + gap
+            + sum(max(c.height() for c in row) for row in rows) + gap
+        )
+        self.assertEqual(img.height(), compact_h)
+
+    def test_three_export_names_share_one_prefix(self):
+        win, _app = self._window()
+        win.current_path = "C:/videos/测试视频A 60FPS.mp4"
+        names = [win._chart_export_name(), win._html_export_name(),
+                 win._md_export_name()]
+        self.assertEqual(names, [
+            "hfr_report_测试视频A 60FPS.png",
+            "hfr_report_测试视频A 60FPS.html",
+            "hfr_report_测试视频A 60FPS.md",
+        ])
+
+    def test_scene_evidence_chart_sits_above_the_table(self):
+        win, _app = self._window()
+        layout = win.scene_table.parentWidget().layout()
+        self.assertIs(layout.itemAt(0).widget(), win.scene_chart)
+        self.assertIs(layout.itemAt(1).widget(), win.scene_table)
+
+    def test_scene_table_height_follows_rows_and_chart_takes_spare_space(self):
+        from test_ntsc_rates import scene
+
+        win, app = self._window()
+        win.resize(1280, 1000)
+        win.current_result = self._result([scene(start_sec=float(i * 60)) for i in range(3)])
+        win._refresh_scene_chart()
+        win._refresh_scene_table()
+        app.processEvents()
+        table = win.scene_table
+        rows_h = sum(table.rowHeight(r) for r in range(table.rowCount()))
+        expected = table.horizontalHeader().height() + rows_h + table.frameWidth() * 2 + 2
+        self.assertEqual(table.height(), expected)
+        layout = table.parentWidget().layout()
+        self.assertEqual(layout.stretch(layout.indexOf(win.scene_chart)), 1)
+        self.assertEqual(layout.stretch(layout.indexOf(table)), 0)
+        self.assertGreater(win.scene_chart.height(), table.height())
+
+    def test_report_preview_renders_markdown_and_source_toggle(self):
+        from test_ntsc_rates import scene
+
+        win, app = self._window()
+        report_tab = next(
+            i for i in range(win.tabs.count()) if win.tabs.tabText(i) == "分析报告"
+        )
+        win.tabs.setCurrentIndex(report_tab)
+        app.processEvents()
+        win.current_result = self._result([scene(start_sec=float(i * 60)) for i in range(3)])
+        win._refresh_report()
+        app.processEvents()
+        self.assertIs(win.report_stack.currentWidget(), win.report_preview)
+        self.assertIn("## 4. 动态片段像素抽检", win.report_markdown)
+        self.assertEqual(win.report_edit.toPlainText(), win.report_markdown)
+        plain = win.report_preview.toPlainText()
+        self.assertIn("动态片段像素抽检", plain)
+        self.assertNotIn("## 4.", plain)
+        self.assertNotIn("**判读**", plain)
+        from PySide6.QtGui import QTextTable, QTextLength
+
+        doc = win.report_preview.document()
+        tables = [f for f in doc.rootFrame().childFrames() if isinstance(f, QTextTable)]
+        self.assertEqual(len(tables), 1)
+        tfmt = tables[0].format()
+        self.assertEqual(tfmt.width().type(), QTextLength.Type.PercentageLength)
+        self.assertGreater(tfmt.width().rawValue(), 90.0)
+        self.assertLess(tfmt.width().rawValue(), 100.0)
+        self.assertGreaterEqual(tfmt.cellPadding(), 6)
+        self.assertEqual(tfmt.headerRowCount(), 1)
+        self.assertNotEqual(
+            tables[0].cellAt(0, 0).format().background().color().name(),
+            tables[0].cellAt(1, 0).format().background().color().name(),
+        )
+
+        def assert_table_follows_body_column():
+            probe = doc.begin()
+            while probe.isValid() and (
+                probe.textList() is None or not probe.layout().lineCount()
+            ):
+                probe = probe.next()
+            self.assertTrue(probe.isValid())
+            body_line = probe.layout().lineAt(0)
+            rect = doc.documentLayout().frameBoundingRect(tables[0])
+            self.assertAlmostEqual(rect.x(), body_line.x(), delta=1.0)
+            self.assertAlmostEqual(
+                rect.x() + rect.width(),
+                body_line.x() + body_line.width(),
+                delta=1.0,
+            )
+            subtitle = doc.begin()
+            while subtitle.isValid():
+                if subtitle.blockFormat().headingLevel() == 3:
+                    break
+                subtitle = subtitle.next()
+            self.assertTrue(subtitle.isValid())
+            self.assertAlmostEqual(
+                subtitle.layout().lineAt(0).x(), body_line.x(), delta=1.0
+            )
+            self.assertGreaterEqual(tables[0].format().topMargin(), 10.0)
+
+        assert_table_follows_body_column()
+        block = doc.begin()
+        while block.isValid() and block.text() != "4. 动态片段像素抽检":
+            block = block.next()
+        self.assertTrue(block.isValid())
+        self.assertEqual(block.blockFormat().headingLevel(), 2)
+        self.assertGreaterEqual(block.blockFormat().topMargin(), 20)
+        self.assertEqual(block.blockFormat().bottomMargin(), 6)
+        import main
+        from PySide6.QtGui import QTextCursor
+
+        self.assertAlmostEqual(doc.defaultFont().pointSizeF(), 11.5, places=1)
+        heading_sizes = {}
+        judge_block = None
+        block = doc.begin()
+        while block.isValid():
+            level = block.blockFormat().headingLevel()
+            if level and level not in heading_sizes:
+                heading_sizes[level] = (
+                    block.begin().fragment().charFormat().fontPointSize()
+                )
+            if judge_block is None and "判读：" in block.text():
+                judge_block = block
+            block = block.next()
+        self.assertEqual(heading_sizes, {1: 16.0, 2: 13.5, 3: 12.0})
+        self.assertIsNotNone(judge_block)
+        judge_text = judge_block.text()
+        marker = judge_text.index("判读：")
+        cur = QTextCursor(doc)
+        cur.setPosition(judge_block.position() + marker + 1)
+        self.assertEqual(
+            cur.charFormat().background().color().name(),
+            main.THEMES["dark"]["judge_bg"].lower(),
+        )
+        self.assertEqual(
+            cur.charFormat().foreground().color().name(),
+            main.THEMES["dark"]["judge_fg"].lower(),
+        )
+        cur.setPosition(judge_block.position() + len(judge_text) - 1)
+        self.assertEqual(
+            cur.charFormat().background().color().name(),
+            main.THEMES["dark"]["judge_bg"].lower(),
+        )
+        cur.setPosition(judge_block.position() + marker - 1)
+        self.assertNotEqual(
+            cur.charFormat().background().color().name(),
+            main.THEMES["dark"]["judge_bg"].lower(),
+        )
+        win.resize(1280, 1000)
+        app.processEvents()
+        self.assertEqual(win.report_preview.horizontalScrollBar().maximum(), 0)
+        assert_table_follows_body_column()
+        win.report_source_chk.setChecked(True)
+        self.assertIs(win.report_stack.currentWidget(), win.report_edit)
+        win.report_source_chk.setChecked(False)
+        self.assertIs(win.report_stack.currentWidget(), win.report_preview)
+        win.apply_theme("light")
+        self.assertIn("动态片段像素抽检", win.report_preview.toPlainText())
+        light_doc = win.report_preview.document()
+        block = light_doc.begin()
+        while block.isValid() and "判读：" not in block.text():
+            block = block.next()
+        self.assertTrue(block.isValid())
+        cur = QTextCursor(light_doc)
+        cur.setPosition(block.position() + block.text().index("判读：") + 1)
+        self.assertEqual(
+            cur.charFormat().background().color().name(),
+            main.THEMES["light"]["judge_bg"].lower(),
+        )
+
+    def test_report_context_menu_copies_selection_or_raw_markdown(self):
+        from PySide6.QtCore import QEvent, QPoint, Qt
+        from PySide6.QtGui import QContextMenuEvent, QKeyEvent
+        from PySide6.QtWidgets import QApplication
+        from test_ntsc_rates import scene
+
+        win, app = self._window()
+        win.current_result = self._result([scene(start_sec=5.0)])
+        win._refresh_report()
+        app.processEvents()
+        self.assertFalse(win.report_preview.textCursor().hasSelection())
+        menu = win._build_report_context_menu(QPoint(4, 4))
+        acts = [a for a in menu.actions() if not a.isSeparator()]
+        self.assertEqual(
+            [a.text() for a in acts],
+            ["复制", "全选", "复制 Markdown 源码"],
+        )
+        self.assertFalse(acts[0].isEnabled())
+        self.assertTrue(acts[2].isEnabled())
+        QApplication.clipboard().setText("sentinel")
+        acts[2].trigger()
+        self.assertEqual(QApplication.clipboard().text(), win.report_markdown)
+        self.assertIn("## 4.", QApplication.clipboard().text())
+        menu.deleteLater()
+
+        win.report_preview.selectAll()
+        rendered = win.report_preview.toPlainText()
+        menu = win._build_report_context_menu(QPoint(4, 4))
+        acts = [a for a in menu.actions() if not a.isSeparator()]
+        self.assertTrue(acts[0].isEnabled())
+        QApplication.clipboard().setText("sentinel")
+        acts[0].trigger()
+        self.assertEqual(QApplication.clipboard().text(), rendered)
+        self.assertNotIn("## 4.", rendered)
+        menu.deleteLater()
+
+        QApplication.clipboard().setText("sentinel")
+        key_event = QKeyEvent(
+            QEvent.Type.KeyPress,
+            Qt.Key.Key_C,
+            Qt.KeyboardModifier.ControlModifier,
+        )
+        QApplication.sendEvent(win.report_preview, key_event)
+        app.processEvents()
+        self.assertEqual(QApplication.clipboard().text(), rendered)
+
+        shown = []
+        original_execute = win.report_preview._execute_context_menu
+        win.report_preview._execute_context_menu = (
+            lambda context_menu, global_pos: shown.append(context_menu)
+        )
+        try:
+            event = QContextMenuEvent(
+                QContextMenuEvent.Reason.Mouse,
+                QPoint(4, 4),
+                win.report_preview.mapToGlobal(QPoint(4, 4)),
+            )
+            QApplication.sendEvent(win.report_preview.viewport(), event)
+        finally:
+            win.report_preview._execute_context_menu = original_execute
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(
+            [a.text() for a in shown[0].actions() if not a.isSeparator()],
+            ["复制", "全选", "复制 Markdown 源码"],
+        )
+        self.assertTrue(shown[0].actions()[0].isEnabled())
+        shown[0].deleteLater()
+
+    def test_report_ctrl_wheel_zooms_text_and_keeps_alignment(self):
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QTextTable, QWheelEvent
+        from PySide6.QtWidgets import QApplication
+        from test_ntsc_rates import scene
+
+        win, app = self._window()
+        report_tab = next(
+            i for i in range(win.tabs.count()) if win.tabs.tabText(i) == "分析报告"
+        )
+        win.tabs.setCurrentIndex(report_tab)
+        app.processEvents()
+        win.current_result = self._result([scene(start_sec=5.0)])
+        win._refresh_report()
+        app.processEvents()
+        preview = win.report_preview
+
+        def scroll_wheel(delta_y, ctrl):
+            modifiers = (
+                Qt.KeyboardModifier.ControlModifier
+                if ctrl
+                else Qt.KeyboardModifier.NoModifier
+            )
+            event = QWheelEvent(
+                QPointF(120, 120),
+                QPointF(preview.viewport().mapToGlobal(QPoint(120, 120))),
+                QPoint(),
+                QPoint(0, delta_y),
+                Qt.MouseButton.NoButton,
+                modifiers,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            QApplication.sendEvent(preview.viewport(), event)
+            app.processEvents()
+
+        def font_sizes():
+            doc = preview.document()
+            headings = {}
+            block = doc.begin()
+            while block.isValid():
+                level = block.blockFormat().headingLevel()
+                if level and level not in headings:
+                    headings[level] = (
+                        block.begin().fragment().charFormat().fontPointSize()
+                    )
+                block = block.next()
+            return doc.defaultFont().pointSizeF(), headings
+
+        base_pt, base_headings = font_sizes()
+        self.assertEqual(win.report_zoom_pct, 100)
+        self.assertAlmostEqual(base_pt, 11.5, places=1)
+        self.assertEqual(base_headings, {1: 16.0, 2: 13.5, 3: 12.0})
+
+        scroll_wheel(120, ctrl=True)
+        self.assertEqual(win.report_zoom_pct, 110)
+        zoom_pt, zoom_headings = font_sizes()
+        self.assertAlmostEqual(zoom_pt, 11.5 * 1.1, places=1)
+        self.assertAlmostEqual(zoom_headings[1], 16.0 * 1.1, places=1)
+        self.assertAlmostEqual(zoom_headings[2], 13.5 * 1.1, places=1)
+        self.assertEqual(preview.horizontalScrollBar().maximum(), 0)
+        doc = preview.document()
+        tables = [f for f in doc.rootFrame().childFrames() if isinstance(f, QTextTable)]
+        probe = doc.begin()
+        while probe.isValid() and (
+            probe.textList() is None or not probe.layout().lineCount()
+        ):
+            probe = probe.next()
+        self.assertTrue(probe.isValid())
+        body_line = probe.layout().lineAt(0)
+        rect = doc.documentLayout().frameBoundingRect(tables[0])
+        self.assertAlmostEqual(rect.x(), body_line.x(), delta=1.0)
+        self.assertAlmostEqual(
+            rect.x() + rect.width(),
+            body_line.x() + body_line.width(),
+            delta=1.0,
+        )
+
+        scroll_wheel(120, ctrl=False)
+        self.assertEqual(win.report_zoom_pct, 110)
+        win.apply_theme("light")
+        app.processEvents()
+        self.assertEqual(win.report_zoom_pct, 110)
+        self.assertAlmostEqual(
+            preview.document().defaultFont().pointSizeF(), 12.65, places=1
+        )
+        scroll_wheel(-120, ctrl=True)
+        self.assertEqual(win.report_zoom_pct, 100)
+        restored_pt, restored_headings = font_sizes()
+        self.assertAlmostEqual(restored_pt, 11.5, places=1)
+        self.assertEqual(restored_headings, {1: 16.0, 2: 13.5, 3: 12.0})
+
+    def test_save_report_writes_raw_markdown_not_preview_text(self):
+        import tempfile
+        from unittest import mock
+        from test_ntsc_rates import scene
+        import main
+
+        win, app = self._window()
+        win.current_result = self._result([scene(start_sec=5.0)])
+        win._refresh_report()
+        app.processEvents()
+        with tempfile.TemporaryDirectory() as td:
+            dest = os.path.join(td, "report.md")
+            with mock.patch.object(
+                main.QFileDialog, "getSaveFileName", return_value=(dest, "Markdown (*.md)")
+            ):
+                win.save_report()
+            with open(dest, encoding="utf-8") as fh:
+                saved = fh.read()
+        self.assertEqual(saved, win.report_markdown)
+        self.assertIn("## 4.", saved)
+        self.assertNotIn("## 4.", win.report_preview.toPlainText())
+
+
+    def test_sample_count_spin_is_compact(self):
+        win, app = self._window()
+        spin = win.scenes_spin
+        self.assertEqual(spin.width(), 96)
+        self.assertEqual((spin.minimum(), spin.maximum()), (3, 12))
+        spin.setValue(12)
+        app.processEvents()
+        self.assertEqual(spin.value(), 12)
+
+
 if __name__ == "__main__":
     unittest.main()

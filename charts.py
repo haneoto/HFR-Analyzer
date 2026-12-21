@@ -743,6 +743,11 @@ class SceneEvidenceChart(_BaseChart):
             p.drawText(plot, Qt.AlignCenter, "分析完成后显示")
             return
 
+        # The legend gets its own row above the plot: inside the plot it
+        # collided with the "6↑" clipped-value label once the chart was laid
+        # out at the report's full width.
+        plot.setTop(plot.top() + 14.0)
+
         # Linear scale, because the whole point is judging 3.98 against 3.40 --
         # any compressive scale blurs exactly the comparison that matters.  A
         # rare 80x spike is clipped at the top and labelled with its real value.
@@ -807,10 +812,11 @@ class SceneEvidenceChart(_BaseChart):
             p.drawText(QRectF(cx - slot_w / 2.0, plot.bottom() + 4, slot_w, 16),
                        Qt.AlignCenter, label)
 
-        # Legend inside the plot so it cannot collide with the card subtitle.
+        # Legend in its own row so it cannot collide with the card subtitle,
+        # the clipped-value label or the bars.
         p.setFont(QFont("Microsoft YaHei UI", 7))
         lx = plot.left() + 4
-        ly = plot.top() + 6
+        ly = plot.top() - 18
         # The source bar switches colour with the hit test, so the legend must
         # spell out both states -- otherwise "red" reads as "above threshold"
         # when it actually means "passed both the threshold and the selectivity

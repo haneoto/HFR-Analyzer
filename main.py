@@ -8,7 +8,7 @@ import traceback
 import ctypes
 import math
 
-from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QPointF, QRectF, QSettings, QSize, Qt, QThread, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QPoint, QPointF, QRectF, QSettings, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -22,6 +22,11 @@ from PySide6.QtGui import (
     QPalette,
     QPen,
     QPixmap,
+    QTextCharFormat,
+    QTextCursor,
+    QTextFormat,
+    QTextLength,
+    QTextTable,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -34,6 +39,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -41,11 +47,13 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QStackedWidget,
     QStyle,
     QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
+    QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
@@ -53,11 +61,12 @@ from PySide6.QtWidgets import (
 import analyzer
 from analyzer import AnalysisResult, analyze_video, format_markdown_report, format_ratio
 from charts import ModHistChart, RScoresChart, SceneEvidenceChart, SpectrumChart, TimelineChart, set_chart_theme
-from html_report import build_html_report
+from html_report import THEMES, build_html_report
 
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".ts", ".m2ts", ".avi", ".webm", ".flv", ".wmv"}
 APP_VERSION = "1.0.4"
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "hfr_analyzer.ico")
+EXPORT_PREFIX = "hfr_report_"
 ASSET_DIR = os.path.dirname(ICON_PATH).replace("\\", "/")
 
 
@@ -930,6 +939,42 @@ class DropZone(QFrame):
             self.clicked.emit()
 
 
+class _ReportBrowser(QTextBrowser):
+    """Reading view with an in-app Chinese context menu."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.menu_builder = None
+        self.zoom_step = None
+
+    def wheelEvent(self, event) -> None:
+        if (
+            self.zoom_step is not None
+            and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+        ):
+            delta = event.angleDelta().y()
+            if not delta:
+                delta = event.pixelDelta().y()
+            if delta:
+                self.zoom_step(1 if delta > 0 else -1)
+                event.accept()
+                return
+        super().wheelEvent(event)
+
+    def contextMenuEvent(self, event) -> None:
+        builder = self.menu_builder
+        if builder is None:
+            super().contextMenuEvent(event)
+            return
+        menu = builder(event.pos())
+        self._execute_context_menu(menu, event.globalPos())
+        event.accept()
+
+    def _execute_context_menu(self, menu, global_pos) -> None:
+        menu.exec(global_pos)
+        menu.deleteLater()
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -1019,6 +1064,7 @@ class MainWindow(QMainWindow):
         self.scenes_spin.setValue(6)
         self.scenes_spin.setSuffix(" 段")
         self.scenes_spin.setPrefix("  ")
+        self.scenes_spin.setFixedWidth(96)
         self.scenes_spin.valueChanged.connect(self._on_scenes_changed)
         ctrl.addWidget(self.scenes_spin)
 
@@ -1196,6 +1242,14 @@ class MainWindow(QMainWindow):
         slay.setContentsMargins(10, 10, 10, 10)
         slay.setSpacing(8)
 
+        # Per-scene cadence evidence is the at-a-glance summary of the table
+        # below: the verdict's "N 段锁定 X Hz" claim comes from these probes.
+        self.scene_chart = SceneEvidenceChart()
+        self.scene_chart.setMinimumHeight(190)
+        # Spare tab height goes to the chart; the table below is sized to its
+        # rows instead of being stretched into a large empty box.
+        slay.addWidget(self.scene_chart, 1)
+
         self.scene_table = QTableWidget(0, 10)
         self.scene_table.setItemDelegate(_KeepForegroundDelegate(self.scene_table))
         self.scene_table.setAlternatingRowColors(True)
@@ -1214,13 +1268,7 @@ class MainWindow(QMainWindow):
                 hdr_item.setToolTip(tip)
         self.scene_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.scene_table.itemSelectionChanged.connect(self._on_scene_selected)
-        slay.addWidget(self.scene_table, 1)
-
-        # Per-scene cadence evidence lives here, next to the table it explains:
-        # the verdict's "N 段锁定 X Hz" claim comes from these two probes.
-        self.scene_chart = SceneEvidenceChart()
-        self.scene_chart.setMinimumHeight(190)
-        slay.addWidget(self.scene_chart, 0)
+        slay.addWidget(self.scene_table, 0)
 
         gop_box = QFrame()
         gop_box.setObjectName("gopBox")
@@ -1254,18 +1302,22 @@ class MainWindow(QMainWindow):
         rlay.setSpacing(8)
 
         rbar = QHBoxLayout()
+        self.report_source_chk = QCheckBox("显示 Markdown 源码")
+        self.report_source_chk.setToolTip("勾选查看 Markdown 源码；取消勾选回到排版阅读视图")
+        self.report_source_chk.toggled.connect(self._toggle_report_source)
+        rbar.addWidget(self.report_source_chk)
         rbar.addStretch(1)
 
         self.export_html_btn = QPushButton("导出 HTML")
         self.export_html_btn.setEnabled(False)
-        self.export_html_btn.setToolTip("导出图文并茂的 HTML 报告：结论卡、构成比例、内嵌四图、判读与像素抽检表")
+        self.export_html_btn.setToolTip("导出图文并茂的 HTML 报告：结论卡、构成比例、四张总览图、像素抽检表，以及通栏的抽样场景像素证据图与判读")
         self.export_html_btn.clicked.connect(self.save_html_report)
         rbar.addWidget(self.export_html_btn)
 
         self.export_chart_btn = QPushButton("导出 PNG")
         self.export_chart_btn.setEnabled(False)
         self.export_html_btn.setEnabled(False)
-        self.export_chart_btn.setToolTip("导出 PNG 图表：将结论卡与四张图表合成一张 PNG 图片（3 倍分辨率）")
+        self.export_chart_btn.setToolTip("导出 PNG 图表：将结论卡、四张总览图与抽样场景像素证据图合成一张 PNG 图片（3 倍分辨率）")
         self.export_chart_btn.clicked.connect(self.save_chart_image)
         rbar.addWidget(self.export_chart_btn)
         save_btn = QPushButton("导出 Markdown")
@@ -1273,10 +1325,26 @@ class MainWindow(QMainWindow):
         rbar.addWidget(save_btn)
         rlay.addLayout(rbar)
 
+        # Default to a rendered reading view; the raw Markdown remains one
+        # check box away for copying or debugging.
+        self.report_stack = QStackedWidget()
+        self.report_preview = _ReportBrowser()
+        self.report_preview.setObjectName("reportPreview")
+        self.report_preview.setReadOnly(True)
+        self.report_preview.setOpenExternalLinks(False)
+        self.report_preview.menu_builder = self._build_report_context_menu
+        self.report_preview.zoom_step = self._zoom_report
+        self.report_stack.addWidget(self.report_preview)
         self.report_edit = QPlainTextEdit()
         self.report_edit.setReadOnly(True)
-        rlay.addWidget(self.report_edit, 1)
+        self.report_stack.addWidget(self.report_edit)
+        rlay.addWidget(self.report_stack, 1)
+        self.report_markdown = ""
+        self.report_zoom_pct = 100
+        self._report_scroll_restore_pending = False
+        self._report_scroll_restore_ratio = 0.0
         self.tabs.addTab(tab_rep, "分析报告")
+        self.tabs.currentChanged.connect(self._on_report_tab_changed)
 
     # Allow dropping anywhere on the main window as well
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
@@ -1318,7 +1386,9 @@ class MainWindow(QMainWindow):
 
         self.scene_table.setRowCount(0)
         self.gop_detail_lbl.setText("分析完成后，选中表格中的某一行即可查看该场景按 miniGOP 偏移分层的分布。")
+        self.report_markdown = ""
         self.report_edit.clear()
+        self.report_preview.clear()
 
     def start_analysis(self, path: str) -> None:
         if self.worker and self.worker.isRunning():
@@ -1477,6 +1547,9 @@ class MainWindow(QMainWindow):
             if 0 <= sel_row < self.scene_table.rowCount():
                 self.scene_table.selectRow(sel_row)
 
+        if hasattr(self, "report_preview"):
+            self._render_report_preview()
+
     def _apply_verdict_style(self, code: str) -> None:
         styles = VERDICT_STYLES[self.current_theme]
         bg, border, fg = styles.get(code, styles["unknown"])
@@ -1587,71 +1660,17 @@ class MainWindow(QMainWindow):
         """
         res = self.current_result
         if not res or not res.scenes:
+            self.scene_chart.veto_note = ""
             self.scene_chart.set_data([], [], [], [])
             return
-        src = res.suspected_source_fps or 25.0
-        # Neighbour probe: the nearest candidate the verdict compares against.
-        if abs(src - 24.0) < 0.5:
-            rival, src_field, rival_field = 25.0, "24", "25"
-        elif abs(src - 30.0) < 0.5:
-            rival, src_field, rival_field = 25.0, "30", "25"
-        else:
-            rival, src_field, rival_field = 24.0, "25", "24"
-
-        labels, src_vals, rival_vals, hits = [], [], [], []
-        # The chart must apply the SAME exclusions as the verdict, otherwise a
-        # native file whose source probe sits on a GOP harmonic would show as
-        # "5/6 scenes hit" and read like interpolation.
-        harmonic = analyzer._gop_harmonic_index(src, res.fps_nom, res.mini_gop)
-        harm_step = res.fps_nom / res.mini_gop if res.mini_gop >= 2 else 0.0
-        # The fundamental (fps/miniGOP) is often below the lowest probe in
-        # pkt_fft_snr (5 Hz), so look for an exact match first and fall back to
-        # the nearest lower probe; a missing value must not become "0.00x".
-        lower_hz, lower = 0.0, 0.0
-        if harm_step:
-            exact = [k for k in res.pkt_fft_snr if abs(k - harm_step) < 0.05]
-            if exact:
-                lower_hz = exact[0]
-            else:
-                below = [k for k in res.pkt_fft_snr if k <= harm_step]
-                if below:
-                    lower_hz = max(below)
-            if lower_hz:
-                lower = res.pkt_fft_snr.get(lower_hz, 0.0)
-        pkt_ratio = res.pkt_fft_snr.get(src, 0.0) / lower if lower > 0 else 0.0
-        harmonic_veto = bool(harmonic) and (pkt_ratio < 2.0 if lower > 0 else True)
-
-        for s in res.scenes:
-            mm, ss = divmod(int(s.start_sec), 60)
-            labels.append(f"{mm:02d}:{ss:02d}")
-            sv = max(
-                getattr(s, f"fft_sharp_{src_field}", 0.0),
-                getattr(s, f"fft_hf_{src_field}", 0.0),
-            )
-            rv = max(
-                getattr(s, f"fft_sharp_{rival_field}", 0.0),
-                getattr(s, f"fft_hf_{rival_field}", 0.0),
-                getattr(s, "fft_sharp_30", 0.0) if src_field == "25" else 0.0,
-            )
-            src_vals.append(sv)
-            rival_vals.append(rv)
-            hits.append((not harmonic_veto) and sv >= 3.5 and sv >= rv * 1.8)
-        if harmonic_veto:
-            if lower > 0:
-                self.scene_chart.veto_note = (
-                    f"{src:g} Hz 是 miniGOP={res.mini_gop} 的第 {harmonic} 次谐波，"
-                    f"且包频谱仅为 {lower_hz:g} Hz 的 {pkt_ratio:.2f}×（<2×），按编码器周期排除"
-                )
-            else:
-                # Fundamental below the lowest probed bin: state the harmonic
-                # fact alone instead of inventing a 0.00x ratio.
-                self.scene_chart.veto_note = (
-                    f"{src:g} Hz 是 miniGOP={res.mini_gop} 的第 {harmonic} 次谐波"
-                    f"（基频 {harm_step:g} Hz 低于包频谱最低探针），按编码器周期排除"
-                )
-        else:
-            self.scene_chart.veto_note = ""
-        self.scene_chart.set_data(labels, src_vals, rival_vals, hits, src_hz=src, rival_hz=rival)
+        # One shared series: the chart, the Markdown report and the HTML report
+        # must all apply the same hit test and the same harmonic veto.
+        ev = analyzer._scene_evidence_series(res)
+        self.scene_chart.veto_note = ev["veto_note"]
+        self.scene_chart.set_data(
+            ev["labels"], ev["src_vals"], ev["rival_vals"], ev["hits"],
+            src_hz=ev["src_hz"], rival_hz=ev["rival_hz"],
+        )
 
     def _refresh_chart_notice(self) -> None:
         """Warn when none of the four charts can support the verdict.
@@ -1718,6 +1737,7 @@ class MainWindow(QMainWindow):
         scene_hz = res.suspected_source_fps if res and res.suspected_source_fps > 0 else 25.0
         self._apply_scene_headers(scene_hz)
         self.scene_table.setRowCount(0)
+        self._fit_scene_table_height()
         if not res or not res.scenes:
             self.gop_detail_lbl.setText("未运行深度像素分析（或未检测到足够动态场景）。")
             return
@@ -1749,6 +1769,13 @@ class MainWindow(QMainWindow):
                     item.setForeground(QColor(c_pal["warn_fg"]))
                 self.scene_table.setItem(r, c, item)
         self.scene_table.selectRow(0)
+        self._fit_scene_table_height()
+
+    def _fit_scene_table_height(self) -> None:
+        """Size the table to its rows so the chart can take the spare height."""
+        t = self.scene_table
+        rows_h = sum(t.rowHeight(r) for r in range(t.rowCount()))
+        t.setFixedHeight(t.horizontalHeader().height() + rows_h + t.frameWidth() * 2 + 2)
 
     def _on_scene_selected(self) -> None:
         res = self.current_result
@@ -1769,19 +1796,227 @@ class MainWindow(QMainWindow):
             + "\n".join(grouped)
         )
 
+    def _toggle_report_source(self, show_source: bool) -> None:
+        self.report_stack.setCurrentWidget(
+            self.report_edit if show_source else self.report_preview
+        )
+
+    def _render_report_preview(self) -> None:
+        """Render the Markdown source in a theme-matched read-only browser."""
+        if self.current_theme == "dark":
+            bg, border = "#161b22", "#30363d"
+        else:
+            bg, border = "#ffffff", "#d0d7de"
+        self.report_preview.setStyleSheet(
+            "QTextBrowser#reportPreview {"
+            f" background-color: {bg}; border: 1px solid {border};"
+            " border-radius: 8px; padding: 10px; }"
+        )
+        font = QFont("Microsoft YaHei UI")
+        font.setPointSizeF(11.5 * self.report_zoom_pct / 100.0)
+        self.report_preview.document().setDefaultFont(font)
+        self.report_preview.setMarkdown(self.report_markdown)
+        self._style_report_document()
+
+    def _style_report_document(self) -> None:
+        """Add heading rhythm and readable table chrome to the Qt rich text."""
+        doc = self.report_preview.document()
+        dark = self.current_theme == "dark"
+        palette = THEMES[self.current_theme]
+        zoom = self.report_zoom_pct / 100.0
+        accent = QColor(palette["judge_border"])
+        border = QColor(palette["border"])
+        header_bg = QColor("#1f2937" if dark else "#eaeef2")
+        header_fg = QColor(palette["text"])
+        judge_bg = QColor(palette["judge_bg"])
+        judge_fg = QColor(palette["judge_fg"])
+        band_a = QColor("#161b22" if dark else "#ffffff")
+        band_b = QColor("#1b212b" if dark else "#f6f8fa")
+
+        for frame in doc.rootFrame().childFrames():
+            if not isinstance(frame, QTextTable):
+                continue
+            tfmt = frame.format()
+            tfmt.setWidth(QTextLength(QTextLength.Type.PercentageLength, 99.5))
+            tfmt.setCellPadding(7)
+            tfmt.setBorder(1)
+            tfmt.setBorderBrush(border)
+            tfmt.setHeaderRowCount(1)
+            tfmt.setTopMargin(14.0)
+            frame.setFormat(tfmt)
+            for c in range(frame.columns()):
+                cell = frame.cellAt(0, c)
+                cf = cell.format()
+                cf.setBackground(header_bg)
+                cf.setForeground(header_fg)
+                cf.setFontWeight(QFont.Weight.Bold)
+                cell.setFormat(cf)
+            for r in range(1, frame.rows()):
+                for c in range(frame.columns()):
+                    cell = frame.cellAt(r, c)
+                    cf = cell.format()
+                    cf.setBackground(band_a if r % 2 else band_b)
+                    cell.setFormat(cf)
+
+        cur = QTextCursor(doc)
+        block = doc.begin()
+        while block.isValid():
+            bf = block.blockFormat()
+            level = bf.headingLevel()
+            if level:
+                bf.setTopMargin({1: 4, 2: 26, 3: 13}.get(level, 10))
+                bf.setBottomMargin({1: 8, 2: 6, 3: 4}.get(level, 4))
+                cur.setPosition(block.position())
+                cur.setBlockFormat(bf)
+                # Markdown headings carry a relative FontSizeAdjustment; it
+                # would defeat a merged point size, so clear it first and set
+                # an absolute size on each heading fragment instead.
+                spans = []
+                it = block.begin()
+                while not it.atEnd():
+                    fr = it.fragment()
+                    spans.append((fr.position(), fr.length(), fr.charFormat()))
+                    it += 1
+                size = {1: 16.0, 2: 13.5, 3: 12.0}.get(level, 11.5) * zoom
+                for pos, length, cf in spans:
+                    cf.clearProperty(QTextFormat.Property.FontSizeAdjustment)
+                    cf.setFontPointSize(size)
+                    cf.setFontWeight(QFont.Weight.Bold)
+                    if level >= 2:
+                        cf.setForeground(accent)
+                    cur.setPosition(pos)
+                    cur.setPosition(pos + length, QTextCursor.MoveMode.KeepAnchor)
+                    cur.setCharFormat(cf)
+            else:
+                text = block.text()
+                marker = text.find("判读：")
+                if marker >= 0:
+                    cur.setPosition(block.position() + marker)
+                    cur.setPosition(
+                        block.position() + len(text), QTextCursor.MoveMode.KeepAnchor
+                    )
+                    jf = QTextCharFormat()
+                    jf.setForeground(judge_fg)
+                    jf.setBackground(judge_bg)
+                    jf.setFontWeight(QFont.Weight.DemiBold)
+                    cur.mergeCharFormat(jf)
+            block = block.next()
+        self._align_report_tables()
+
+    def _align_report_tables(self) -> None:
+        """Align subtitles and tables with the list body text column."""
+        doc = self.report_preview.document()
+        body_line = None
+        block = doc.begin()
+        while block.isValid():
+            if block.textList() is not None and block.layout().lineCount():
+                line = block.layout().lineAt(0)
+                if line.width() > 0:
+                    body_line = line
+                    break
+            block = block.next()
+        if body_line is None:
+            return
+        body_left = body_line.x()
+        body_width = body_line.width()
+        # The level-3 evidence subtitle sits inside section 4, between text
+        # blocks; indent it to the same text column as the items and table.
+        block = doc.begin()
+        while block.isValid():
+            bf = block.blockFormat()
+            if bf.headingLevel() == 3 and abs(bf.leftMargin() - body_left) > 0.01:
+                bf.setLeftMargin(body_left)
+                cur = QTextCursor(doc)
+                cur.setPosition(block.position())
+                cur.setBlockFormat(bf)
+            block = block.next()
+        tables = [
+            frame
+            for frame in doc.rootFrame().childFrames()
+            if isinstance(frame, QTextTable)
+        ]
+        available = doc.textWidth() - 2 * doc.documentMargin()
+        if not tables or available <= 0:
+            return
+        width_pct = body_width * 100.0 / available
+        for frame in tables:
+            tfmt = frame.format()
+            tfmt.setWidth(QTextLength(QTextLength.Type.PercentageLength, width_pct))
+            frame.setFormat(tfmt)
+            for _ in range(3):
+                frame_rect = doc.documentLayout().frameBoundingRect(frame)
+                delta = body_left - frame_rect.x()
+                if abs(delta) < 0.25:
+                    break
+                tfmt.setLeftMargin(max(0.0, tfmt.leftMargin() + delta))
+                frame.setFormat(tfmt)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if getattr(self, "report_markdown", "") and hasattr(self, "report_preview"):
+            self._align_report_tables()
+
+    def _zoom_report(self, direction: int) -> None:
+        new_pct = max(70, min(200, self.report_zoom_pct + direction * 10))
+        if new_pct == self.report_zoom_pct:
+            return
+        if not self._report_scroll_restore_pending:
+            bar = self.report_preview.verticalScrollBar()
+            self._report_scroll_restore_ratio = (
+                bar.value() / bar.maximum() if bar.maximum() else 0.0
+            )
+            self._report_scroll_restore_pending = True
+            QTimer.singleShot(0, self._restore_report_scroll)
+        self.report_zoom_pct = new_pct
+        self._render_report_preview()
+
+    def _restore_report_scroll(self) -> None:
+        self._report_scroll_restore_pending = False
+        bar = self.report_preview.verticalScrollBar()
+        if bar.maximum():
+            bar.setValue(round(self._report_scroll_restore_ratio * bar.maximum()))
+
+    def _on_report_tab_changed(self, _index: int) -> None:
+        # The report is rendered while its tab is hidden. Its text column is
+        # only measurable after the tab layout is shown, so align on the next
+        # event-loop turn (after the stacked widget has resized the page).
+        if getattr(self, "report_markdown", ""):
+            QTimer.singleShot(0, self._align_report_tables)
+
+    def _build_report_context_menu(self, _pos: QPoint) -> QMenu:
+        browser = self.report_preview
+        menu = QMenu(browser)
+        copy_text_act = menu.addAction("复制")
+        copy_text_act.setEnabled(browser.textCursor().hasSelection())
+        copy_text_act.triggered.connect(browser.copy)
+        select_act = menu.addAction("全选")
+        select_act.triggered.connect(browser.selectAll)
+        menu.addSeparator()
+        copy_source_act = menu.addAction("复制 Markdown 源码")
+        copy_source_act.setEnabled(bool(self.report_markdown))
+        copy_source_act.triggered.connect(self._copy_report_source)
+        return menu
+
+    def _copy_report_source(self) -> None:
+        if self.report_markdown:
+            QApplication.clipboard().setText(self.report_markdown)
+            self.status_lbl.setText("已复制 Markdown 源码")
+
     def _refresh_report(self) -> None:
         if not self.current_result:
             return
         txt = format_markdown_report(self.current_result)
+        self.report_markdown = txt
         self.report_edit.setPlainText(txt)
+        self._render_report_preview()
 
     def save_report(self) -> None:
-        txt = self.report_edit.toPlainText()
+        txt = self.report_markdown
         if not txt:
             return
         path, _ = QFileDialog.getSaveFileName(
             self, "导出 Markdown 报告",
-            self._export_default_path(f"hfr_report_{self._export_stem()}.md"),
+            self._export_default_path(self._md_export_name()),
             "Markdown (*.md)",
         )
         if path:
@@ -1805,10 +2040,13 @@ class MainWindow(QMainWindow):
 
     def _chart_export_name(self) -> str:
         """Default file name always embeds the real video stem."""
-        return f"hfr_analyzer_{self._export_stem()}.png"
+        return f"{EXPORT_PREFIX}{self._export_stem()}.png"
 
     def _html_export_name(self) -> str:
-        return f"hfr_report_{self._export_stem()}.html"
+        return f"{EXPORT_PREFIX}{self._export_stem()}.html"
+
+    def _md_export_name(self) -> str:
+        return f"{EXPORT_PREFIX}{self._export_stem()}.md"
 
     def _last_export_dir(self) -> str:
         """Directory used the last time a report/chart was exported.
@@ -1864,21 +2102,11 @@ class MainWindow(QMainWindow):
             ("源帧率相位集中度 R", self.r_chart),
             ("数据包大小 FFT 频谱", self.fft_chart),
             ("全片 2s 窗口单侧极小包聚集", self.tl_chart),
-            ("抽样场景像素证据", self.scene_chart),
         ]
-        payloads = []
-        for caption, chart in chart_specs:
-            # HTML already has a larger custom hover bubble, so omit the raster ? badge.
-            prev_hide = getattr(chart, "hide_help_icon", None)
-            if prev_hide is not None:
-                chart.hide_help_icon = True
-            try:
-                png = self._widget_png(chart, 2.0)
-            finally:
-                if prev_hide is not None:
-                    chart.hide_help_icon = prev_hide
-                    chart.update()
-            payloads.append((caption, png, getattr(chart, "title_tip", "")))
+        payloads = [self._chart_payload(caption, chart) for caption, chart in chart_specs]
+        # The scene chart is not a small tile in 图表总览: it goes full width at
+        # the bottom of 动态片段像素抽检, next to its 判读.
+        scene_payload = self._scene_chart_payload() if res.scenes else None
         style = VERDICT_STYLES[self.current_theme].get(res.verdict_code, VERDICT_STYLES[self.current_theme]["unknown"])
         return build_html_report(
             res,
@@ -1886,7 +2114,52 @@ class MainWindow(QMainWindow):
             theme=self.current_theme,
             verdict_style=style,
             app_version=APP_VERSION,
+            scene_chart=scene_payload,
         )
+
+    def _chart_payload(self, caption: str, chart) -> tuple:
+        """Render one chart for the HTML report as (caption, png, tip)."""
+        # HTML already has a larger custom hover bubble, so omit the raster ? badge.
+        prev_hide = getattr(chart, "hide_help_icon", None)
+        if prev_hide is not None:
+            chart.hide_help_icon = True
+        try:
+            png = self._widget_png(chart, 2.0)
+        finally:
+            if prev_hide is not None:
+                chart.hide_help_icon = prev_hide
+                chart.update()
+        return (caption, png, getattr(chart, "title_tip", ""))
+
+    def _build_scene_chart(self, width: int, height: int) -> SceneEvidenceChart:
+        """Detached scene-evidence chart laid out at a requested size.
+
+        The live widget belongs to the "抽样场景详情" tab.  Until that tab has
+        been shown its layout is not applied and it can still sit at a
+        640x480 default, so neither the HTML nor the PNG exporter should reuse
+        its size (or paint its raster) directly.  Both build a fresh chart
+        with the same series, veto note and theme instead.
+        """
+        live = self.scene_chart
+        chart = SceneEvidenceChart()
+        chart.hide_help_icon = True
+        chart.veto_note = live.veto_note
+        chart.set_data(
+            live.labels, live.src_vals, live.rival_vals, live.hits,
+            src_hz=live.src_hz, rival_hz=live.rival_hz, threshold=live.threshold,
+        )
+        chart.resize(width, height)
+        return chart
+
+    def _scene_chart_payload(self) -> tuple:
+        """Render a dedicated full-width 抽样场景像素证据 PNG for the HTML report."""
+        chart = self._build_scene_chart(1090, 320)
+        tip = getattr(chart, "title_tip", "")
+        try:
+            png = self._widget_png(chart, 2.0)
+        finally:
+            chart.deleteLater()
+        return ("抽样场景像素证据", png, tip)
 
     def save_html_report(self) -> None:
         if self.current_result is None:
@@ -1911,24 +2184,61 @@ class MainWindow(QMainWindow):
         self._remember_export_path(path)
         self.status_lbl.setText(f"已导出 HTML：{os.path.basename(path)}")
 
+    @staticmethod
+    def _paint_chart(p: QPainter, chart, x: float, y: float) -> None:
+        p.save()
+        p.translate(int(x), int(y))
+        prev_hide = getattr(chart, "hide_help_icon", None)
+        if prev_hide is not None:
+            chart.hide_help_icon = True
+        try:
+            chart.render(p, QPoint(0, 0))
+        finally:
+            if prev_hide is not None:
+                chart.hide_help_icon = prev_hide
+        p.restore()
+
     def render_chart_image(self, scale: float = 3.0) -> QImage | None:
-        """Compose the overview charts into a single image."""
-        charts = (self.mod_chart, self.r_chart, self.fft_chart, self.tl_chart, self.scene_chart)
-        if not self.current_result or not all(c.width() > 0 and c.height() > 0 for c in charts):
+        """Compose the verdict card, a compact 2x2 overview grid and the scene chart.
+
+        Row heights follow the actual pair of charts instead of one global
+        maximum, and the scene-evidence chart is re-laid out at the report
+        width as a full-width footer.  The live scene chart belongs to the
+        "抽样场景详情" tab; until that tab is visited its layout is not applied
+        and it can still be 640x480, which used to create huge empty rows.
+        """
+        res = self.current_result
+        if not res:
+            return None
+        overview = [self.mod_chart, self.r_chart, self.fft_chart, self.tl_chart]
+        if not all(c.width() > 0 and c.height() > 0 for c in overview):
             return None
 
         gap = 12
         pad = 18
         header_h = 54
-        cw = max(c.width() for c in charts)
-        chh = max(c.height() for c in charts)
-        grid_w = cw * 2 + gap
+        rows = [overview[i:i + 2] for i in range(0, len(overview), 2)]
+        row_heights = [max(c.height() for c in row) for row in rows]
         verdict_w = self.verdict_card.width()
         verdict_h = self.verdict_card.height()
-        content_w = max(grid_w, verdict_w)
+        # Make the two-column grid exactly as wide as the verdict card so
+        # every border shares the same left/right edge.  The live charts are
+        # narrower than half the verdict card, so widen them for the render
+        # only and restore their widget sizes afterwards.
+        content_w = max(max(c.width() for c in overview) * 2 + gap, verdict_w)
+        cell_w = (content_w - gap) // 2
+        content_w = cell_w * 2 + gap
+
+        scene_h = 320
+        scene_chart = (
+            self._build_scene_chart(content_w, scene_h) if res.scenes else None
+        )
         logical_w = pad * 2 + content_w
-        n_rows = (len(charts) + 1) // 2
-        logical_h = pad * 2 + header_h + verdict_h + gap + chh * n_rows + gap * (n_rows - 1)
+        logical_h = (
+            pad * 2 + header_h + verdict_h + gap
+            + sum(row_heights) + gap * (len(rows) - 1)
+            + (gap + scene_h if scene_chart is not None else 0)
+        )
 
         img = QImage(int(logical_w * scale), int(logical_h * scale), QImage.Format_ARGB32)
         bg = QColor("#0d1117" if self.current_theme == "dark" else "#f6f8fa")
@@ -1938,54 +2248,57 @@ class MainWindow(QMainWindow):
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         p.scale(scale, scale)
-
-        pal = UI_COLORS[self.current_theme]
-        p.setPen(QColor("#e6edf3" if self.current_theme == "dark" else "#1f2328"))
-        p.setFont(QFont("Microsoft YaHei UI", 15, QFont.Bold))
-        p.drawText(
-            QRectF(pad, pad, logical_w - pad * 2, 26),
-            Qt.AlignLeft | Qt.AlignVCenter,
-            "HFR Analyzer 分析结果",
-        )
-        p.setPen(QColor(pal["muted"]))
-        p.setFont(QFont("Microsoft YaHei UI", 10))
-        if self.current_path:
-            subtitle = os.path.basename(self.current_path)
-        elif self.current_result and self.current_result.path:
-            subtitle = os.path.basename(self.current_result.path)
-        else:
-            subtitle = ""
-        if subtitle:
-            subtitle = p.fontMetrics().elidedText(subtitle, Qt.ElideMiddle, int(logical_w - pad * 2))
+        try:
+            pal = UI_COLORS[self.current_theme]
+            p.setPen(QColor("#e6edf3" if self.current_theme == "dark" else "#1f2328"))
+            p.setFont(QFont("Microsoft YaHei UI", 15, QFont.Bold))
             p.drawText(
-                QRectF(pad, pad + 28, logical_w - pad * 2, 18),
+                QRectF(pad, pad, logical_w - pad * 2, 26),
                 Qt.AlignLeft | Qt.AlignVCenter,
-                subtitle,
+                "HFR Analyzer 分析结果",
             )
+            p.setPen(QColor(pal["muted"]))
+            p.setFont(QFont("Microsoft YaHei UI", 10))
+            if self.current_path:
+                subtitle = os.path.basename(self.current_path)
+            elif res.path:
+                subtitle = os.path.basename(res.path)
+            else:
+                subtitle = ""
+            if subtitle:
+                subtitle = p.fontMetrics().elidedText(subtitle, Qt.ElideMiddle, int(logical_w - pad * 2))
+                p.drawText(
+                    QRectF(pad, pad + 28, logical_w - pad * 2, 18),
+                    Qt.AlignLeft | Qt.AlignVCenter,
+                    subtitle,
+                )
 
-        vy = pad + header_h
-        p.save()
-        p.translate(int(pad + (content_w - verdict_w) / 2), int(vy))
-        self.verdict_card.render(p, QPoint(0, 0))
-        p.restore()
-        grid_x = pad + (content_w - grid_w) / 2
-        chart_y0 = vy + verdict_h + gap
-        for idx, chart in enumerate(charts):
-            row, col = divmod(idx, 2)
-            x = grid_x + col * (cw + gap)
-            y = chart_y0 + row * (chh + gap)
+            vy = pad + header_h
             p.save()
-            p.translate(int(x), int(y))
-            prev_hide = getattr(chart, "hide_help_icon", None)
-            if prev_hide is not None:
-                chart.hide_help_icon = True
-            try:
-                chart.render(p, QPoint(0, 0))
-            finally:
-                if prev_hide is not None:
-                    chart.hide_help_icon = prev_hide
+            p.translate(int(pad + (content_w - verdict_w) / 2), int(vy))
+            self.verdict_card.render(p, QPoint(0, 0))
             p.restore()
-        p.end()
+
+            y = vy + verdict_h + gap
+            old_sizes = [(chart, chart.size()) for chart in overview]
+            try:
+                for chart in overview:
+                    chart.resize(cell_w, chart.height())
+                for row, row_h in zip(rows, row_heights):
+                    x = pad
+                    for chart in row:
+                        self._paint_chart(p, chart, x, y)
+                        x += cell_w + gap
+                    y += row_h + gap
+                if scene_chart is not None:
+                    self._paint_chart(p, scene_chart, pad, y)
+            finally:
+                for chart, size in old_sizes:
+                    chart.resize(size)
+        finally:
+            if scene_chart is not None:
+                scene_chart.deleteLater()
+            p.end()
         return img
 
     def save_chart_image(self) -> None:

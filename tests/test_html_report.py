@@ -71,7 +71,7 @@ class HtmlReportTests(unittest.TestCase):
                 ],
                 theme="dark",
                 verdict_style=("#29280c", "#aab332", "#d4d84a"),
-        app_version="1.0.6",
+        app_version="1.0.7",
                 generated_at=datetime(2026, 12, 20, 8, 30, tzinfo=timezone(timedelta(hours=8))),
             )
         finally:
@@ -114,8 +114,8 @@ class HtmlReportTests(unittest.TestCase):
         self.assertIn("getAttribute(\"data-tip\")", doc)
         self.assertIn("&lt;tag&gt; &amp; &quot;quote&quot;", doc)
         self.assertNotIn("<tag>", doc)
-        self.assertEqual(doc.count("v1.0.6"), 1)
-        self.assertIn("<footer><span>HFR Analyzer v1.0.6</span></footer>", doc)
+        self.assertEqual(doc.count("v1.0.7"), 1)
+        self.assertIn("<footer><span>HFR Analyzer v1.0.7</span></footer>", doc)
         self.assertNotIn('class="version"', doc)
         self.assertNotIn("本地离线生成", doc)
         self.assertNotIn("四张图表已内嵌", doc)

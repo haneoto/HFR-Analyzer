@@ -18,6 +18,10 @@
 
 ![原生 50 fps 的界面示例](doc/screenshots/3-native-50fps.png)
 
+**疑似非原生 50 fps：25 fps 插帧（补帧）至 50 fps**
+
+![疑似非原生 50 fps 的界面示例](doc/screenshots/4-25fps-to-50fps-interpolation.png)
+
 ---
 
 ## 核心特性

@@ -47,6 +47,17 @@ HOLD_PKT_SCREEN_OTHER_MAX_PCT = 20.0
 # Decoded pixel cadence: a held frame is nearly identical to its predecessor.
 HOLD_PIX_MAE = 0.05
 HOLD_PIX_ACTIVE_MAE = 0.25
+# A held picture is not bit-exact: HEVC Main10 at broadcast bitrates leaves ~0.1-0.4
+# grey-level MAE on a duplicated frame (observed 0.02-0.20 at 640x360 luma).  The
+# 0.05 floor only catches near-lossless encodes, so hold detection also accepts an
+# absolute duplicate test: the held parity is dominated by near-zero differences
+# (< HOLD_PIX_SCREEN_MAE) while the other parity is genuinely moving.
+HOLD_PIX_SCREEN_MAE = 1.0
+HOLD_PIX_SCREEN_RATE = 0.75
+# The opposite parity may still hold on slow-motion shots (observed 0.55 of even
+# frames under 1.0 while every odd frame repeated), so the guard only has to keep
+# genuinely static shots -- where both parities sit near 1.0 -- out of the class.
+HOLD_PIX_SCREEN_OTHER_MAX = 0.70
 SCENE_EVIDENCE_THRESHOLD = 3.5
 SCENE_EVIDENCE_SELECTIVITY = 1.8
 # A miniGOP even/odd offset layer whose median packet sizes differ by >=2x is
@@ -338,6 +349,11 @@ class SceneResult:
     # zero rate of diff < HOLD_PIX_MAE and median diff for each residue mod 5.
     mod5_zero_rates: list[float] = field(default_factory=list)
     mod5_med_mae: list[float] = field(default_factory=list)
+    # Share of frames whose difference to the previous frame stays under
+    # HOLD_PIX_SCREEN_MAE.  Lossy duplicate pictures are not bit-exact, so this
+    # absolute near-duplicate rate is the usable hold detector on broadcast encodes.
+    dup_even_lt_1p0_rate: float = 0.0
+    dup_odd_lt_1p0_rate: float = 0.0
 
     def fft_at(self, hz: float) -> tuple[float, float, float]:
         """Return (MAE, sharpness, HF-energy) FFT SNR at the diagnosed source rate."""
@@ -578,19 +594,29 @@ def _scene_hold_kind(s: SceneResult) -> str:
     """
     if s.n_frames < 40:
         return ""
+    # Lossy duplicates are only *near* identical, so the 0.05 near-zero rate is a
+    # weak detector on broadcast encodes (observed 0.1-0.5 on true holds).  Accept
+    # a parity when most of its frames are within HOLD_PIX_SCREEN_MAE of the
+    # previous frame while the opposite parity keeps moving.
+    even_dup_rate = float(getattr(s, "dup_even_lt_1p0_rate", 0.0) or 0.0)
+    odd_dup_rate = float(getattr(s, "dup_odd_lt_1p0_rate", 0.0) or 0.0)
     even_hold = (
         s.mae_ratio <= 0.30
-        and s.zero_even_rate >= 0.10
         and s.mae_odd >= HOLD_PIX_ACTIVE_MAE
-        and s.zero_odd_rate < 0.15
+        and (
+            (s.zero_even_rate >= 0.10 and s.zero_odd_rate < 0.15)
+            or (even_dup_rate >= HOLD_PIX_SCREEN_RATE and odd_dup_rate < HOLD_PIX_SCREEN_OTHER_MAX)
+        )
     )
     if even_hold:
         return "even"
     odd_hold = (
         s.mae_ratio >= 3.0
-        and s.zero_odd_rate >= 0.10
         and s.mae_even >= HOLD_PIX_ACTIVE_MAE
-        and s.zero_even_rate < 0.15
+        and (
+            (s.zero_odd_rate >= 0.10 and s.zero_even_rate < 0.15)
+            or (odd_dup_rate >= HOLD_PIX_SCREEN_RATE and even_dup_rate < HOLD_PIX_SCREEN_OTHER_MAX)
+        )
     )
     if odd_hold:
         return "odd"
@@ -858,6 +884,7 @@ def _select_sample_starts(
     n_scenes: int,
     scene_dur_sec: float,
     bit_rate_mbps: float = 10.0,
+    frame_offset: int = 0,
 ) -> list[int]:
     """Select well-spaced sample starts: both packet-screened hold candidates and clean active windows.
 
@@ -869,8 +896,15 @@ def _select_sample_starts(
     """
     if n_scenes <= 0 or duration_sec < scene_dur_sec + 2:
         return []
-    lo_f = int(min(120.0, duration_sec * 0.08) * fps_nom)
-    hi_f = int(max(lo_f / fps_nom + scene_dur_sec, duration_sec - min(120.0, duration_sec * 0.08) - scene_dur_sec) * fps_nom)
+    # win_stats rows carry *absolute* frame indices (PTS x fps).  Containers that start
+    # at a non-zero time (broadcast TS, often >1 h) shift every index by a large
+    # constant, so the selection range must live in the same space.  Mixing a relative
+    # range with absolute rows leaves the pool empty and the fallback then asks for
+    # frame 6000 of a 4.3M-frame file, i.e. a decode from the very beginning.
+    base = int(frame_offset)
+    margin = min(120.0, max(0.0, duration_sec * 0.08))
+    lo_f = base + int(margin * fps_nom)
+    hi_f = base + int(max(margin + scene_dur_sec, duration_sec - margin - scene_dur_sec) * fps_nom)
 
     # Bitrate-aware minimum odd-frame median packet size so low-bitrate encodes aren't starved
     min_odd_strict = 1500.0 if bit_rate_mbps < 8.0 else 4000.0
@@ -1002,6 +1036,8 @@ def _analyze_scene_pixels(
     d_even_mask = d_idx % 2 == 0
     zero_even_rate = float(np.mean(diff[d_even_mask] < HOLD_PIX_MAE)) if np.any(d_even_mask) else 0.0
     zero_odd_rate = float(np.mean(diff[~d_even_mask] < HOLD_PIX_MAE)) if np.any(~d_even_mask) else 0.0
+    dup_even_rate = float(np.mean(diff[d_even_mask] < HOLD_PIX_SCREEN_MAE)) if np.any(d_even_mask) else 0.0
+    dup_odd_rate = float(np.mean(diff[~d_even_mask] < HOLD_PIX_SCREEN_MAE)) if np.any(~d_even_mask) else 0.0
     valid_d = diff < 20.0
     if not np.any(valid_d):
         valid_d = np.ones_like(diff, dtype=bool)
@@ -1074,7 +1110,9 @@ def _analyze_scene_pixels(
     # floor so a perfect hold reads as a large finite ratio instead.
     _RATIO_FLOOR = 1e-2
     return SceneResult(
-        start_sec=f0 / fps_nom,
+        # Report relative to the container start: broadcast TS captures often begin at a
+        # large PTS offset, and an absolute value would read as "1435 分钟" for a 50 min clip.
+        start_sec=max(0.0, f0 / fps_nom - float(container_start_time)),
         frame_start=int(f0),
         n_frames=n,
         n_keyframes=sum(pflags),
@@ -1082,6 +1120,8 @@ def _analyze_scene_pixels(
         dup_lt_020=int(np.sum(diff < 0.20)),
         zero_even_rate=zero_even_rate,
         zero_odd_rate=zero_odd_rate,
+        dup_even_lt_1p0_rate=dup_even_rate,
+        dup_odd_lt_1p0_rate=dup_odd_rate,
         med_pkt_even=sz_ev,
         med_pkt_odd=sz_od,
         pkt_ratio=sz_ev / max(sz_od, 1.0),
@@ -1584,6 +1624,54 @@ def _decide_verdict(res: AnalysisResult) -> None:
 
         gop_note = f"检测到编码器 miniGOP = {res.mini_gop}，锐度/高频能量的周期峰需按 GOP 层级剥离。" if res.mini_gop >= 2 else ""
 
+        # Decoded pixel holds outrank every packet-side signal: a duplicated picture
+        # can still be carried by a normal-sized reference packet, so the 2 s window
+        # screen reports 0% heavy duplication on high-bitrate UHD encodes.  When most
+        # sampled scenes hold, the file is a duplicated output regardless of packets.
+        if px_confirmed:
+            hold_ratio = n_hold / max(1, len(res.scenes))
+            # >=80% of the sampled scenes holding means the file is a duplicated
+            # output; a lower share stays the existing "hybrid" verdict.
+            if hold_ratio >= 0.8:
+                parity_scenes = [s for s in hold_scenes if s.hold_kind in ("odd", "even")]
+                held_rates = [
+                    float(getattr(s, "dup_odd_lt_1p0_rate", 0.0) or 0.0)
+                    if s.hold_kind == "odd" else float(getattr(s, "dup_even_lt_1p0_rate", 0.0) or 0.0)
+                    for s in parity_scenes
+                ]
+                held_mae = [s.mae_odd if s.hold_kind == "odd" else s.mae_even for s in parity_scenes]
+                act_mae = [s.mae_even if s.hold_kind == "odd" else s.mae_odd for s in parity_scenes]
+                # med_pkt_* are stored in bytes; the report speaks in KB.
+                held_pkt = [
+                    (s.med_pkt_odd if s.hold_kind == "odd" else s.med_pkt_even) / 1000.0
+                    for s in parity_scenes
+                ]
+                act_pkt = [
+                    (s.med_pkt_even if s.hold_kind == "odd" else s.med_pkt_odd) / 1000.0
+                    for s in parity_scenes
+                ]
+                share_txt = f"{100.0 * float(np.median(held_rates)):.0f}%" if held_rates else "-"
+                res.suspected_source_fps = 25.0
+                res.verdict_code = "dup"
+                res.verdict_title = "非原生 50 fps：像素确认 25 fps 重复帧输出"
+                res.verdict_confidence = "极高" if (hold_ratio >= 0.8 and n_hold >= 4) else "高"
+                res.verdict_explanation = (
+                    f"深度分析解码的 {len(res.scenes)} 段中有 {n_hold} 段出现交替保持"
+                    f"（奇数帧保持 {odd_hold} 段、偶数帧保持 {even_hold} 段）：保持侧帧与前帧的 MAE 中位数"
+                    f" {float(np.median(held_mae)):.2f}，运动侧 {float(np.median(act_mae)):.2f}，"
+                    f"保持帧占该侧帧数的中位数 {share_txt}（判据：帧差 <{HOLD_PIX_SCREEN_MAE:g}）。"
+                    f"关键帧 R(25 fps) = {r25:.4f}（mod 2 χ² = {chi2:.1f}）。"
+                    "这是直接解码像素证据，不依赖包大小推断："
+                    f"本片保持帧仍由正常码率的参考帧承载（保持侧包中位数 {float(np.median(held_pkt)):.1f} KB、"
+                    f"运动侧 {float(np.median(act_pkt)):.1f} KB），远高于 <{res.hold_pkt_thresh}B 的包筛查门槛，"
+                    f"所以全片 2 秒窗口包筛查在此类高码率素材上失效（本次判为重度重复段的窗口仅 {res.win_heavy_dup_pct:.1f}%）。"
+                    f"{gop_note}"
+                )
+                res.verdict_caveat = (
+                    "保持类型按输出帧索引的周期位置判定；同一素材内保持相位可能在镜头间奇偶翻转，"
+                    "全局关键帧奇偶会被稀释，应以逐段像素证据为准。"
+                )
+                return
         if mostly_dup:
             res.suspected_source_fps = 25.0
             res.verdict_code = "dup"
@@ -1614,10 +1702,24 @@ def _decide_verdict(res: AnalysisResult) -> None:
                 if len(sym_scenes) < n_pure:
                     outlier_note = f"（其余 {n_pure - len(sym_scenes)} 段含闪光/快速转场等离群波动）"
                 ratio_lo, ratio_hi = (min(sym_ratios), max(sym_ratios)) if sym_ratios else (min(mae_ratios), max(mae_ratios))
+                # A high-bitrate UHD encode carries duplicate pictures in normal-size
+                # reference packets, so the <350 B window screen can read ~0% while
+                # pixels confirm holds.  Say that explicitly instead of printing a
+                # self-contradictory "重复帧段 ≈0.0%" next to "确认 6/6 段保持".
+                if px_confirmed and res.win_heavy_dup_pct < 10.0:
+                    composition = (
+                        f"全片 2s 窗口双侧极小包筛查几乎无命中（重度单侧聚集仅 {res.win_heavy_dup_pct:.1f}%、混合过渡 {res.win_mixed_pct:.1f}%），"
+                        "该类高码率素材的重复画面由正常码率的参考帧承载，包筛查失效；"
+                        "因此以解码像素为准。"
+                    )
+                else:
+                    composition = (
+                        f"混合构成估计（全片 2s 窗口双侧包筛查，段占比非逐帧）：原生高帧特征段 ≈{res.win_active_pct:.1f}%，25 fps 重复帧段 ≈{res.win_heavy_dup_pct:.1f}%，"
+                        f"混合过渡段 ≈{res.win_mixed_pct:.1f}%，其他 ≈{res.win_other_pct:.1f}%。"
+                    )
                 res.verdict_explanation = (
-                    f"混合构成估计（全片 2s 窗口双侧包筛查，段占比非逐帧）：原生高帧特征段 ≈{res.win_active_pct:.1f}%，25 fps 重复帧段 ≈{res.win_heavy_dup_pct:.1f}%，"
-                    f"混合过渡段 ≈{res.win_mixed_pct:.1f}%，其他 ≈{res.win_other_pct:.1f}%。"
-                    f"剔除近零帧差超过 2% 的场景后，剩 {n_pure} 个纯动态场景，其中 {len(sym_scenes)}/{n_pure} 个呈现帧间运动量 MAE 偶/奇对称"
+                    composition
+                    + f"剔除近零帧差超过 2% 的场景后，剩 {n_pure} 个纯动态场景，其中 {len(sym_scenes)}/{n_pure} 个呈现帧间运动量 MAE 偶/奇对称"
                     f"（{format_ratio(ratio_lo)}–{format_ratio(ratio_hi)}），"
                     f"MAE 的 25 Hz SNR 中位数 {med_mae_25:.2f}x{outlier_note}，符合原生 50 fps 特征。"
                     f"{hold_note}{phase_note}{gop_note}"
@@ -2032,8 +2134,8 @@ def analyze_video(
             if sub:
                 c12 = Counter(f % 12 for f in sub)
                 chunk_mod12.append((
-                    s_f / fps_nom / 60.0,
-                    (s_f + chunk_step) / fps_nom / 60.0,
+                    max(0.0, s_f / fps_nom - container_start_time) / 60.0,
+                    max(0.0, (s_f + chunk_step) / fps_nom - container_start_time) / 60.0,
                     [c12.get(i, 0) for i in range(12)],
                 ))
 
@@ -2102,7 +2204,9 @@ def analyze_video(
             n_candidate += 1
         rat = me / (mo + 1.0)
         win_stats.append((int(wf[0]), me, mo, rat, score, candidate, even_tiny_pct, odd_tiny_pct))
-        w_times.append(float(wf[0]) / fps_nom / 60.0)
+        # Relative to the container start: absolute PTS on a broadcast TS capture
+        # would put the chart's x axis at ~1400 min instead of the clip length.
+        w_times.append(max(0.0, float(wf[0]) / fps_nom - container_start_time) / 60.0)
         w_dup.append(score)
         w_ratio.append(min(rat, 50.0))
 
@@ -2165,7 +2269,17 @@ def analyze_video(
     # Stage 3: Sampled scene pixel forensics
     if deep and ffmpeg and fps_nom >= 40.0:
         pkts_by_f = {int(frames[i]): (int(size_arr[i]), bool(kf_arr[i])) for i in range(n_total)}
-        starts = _select_sample_starts(fps_nom, duration, win_stats, n_scenes=n_scenes, scene_dur_sec=scene_dur_sec, bit_rate_mbps=br)
+        # Scene indices are absolute PTS x fps, so the sample range must share that
+        # origin; otherwise every pick lands at the start of the file.
+        starts = _select_sample_starts(
+            fps_nom,
+            duration,
+            win_stats,
+            n_scenes=n_scenes,
+            scene_dur_sec=scene_dur_sec,
+            bit_rate_mbps=br,
+            frame_offset=int(frames[0]) if len(frames) else 0,
+        )
 
         for idx, f0 in enumerate(starts):
             check_cancel()
@@ -2173,7 +2287,7 @@ def analyze_video(
             report(
                 pct,
                 f"阶段 3：动态片段像素抽检（{idx + 1}/{len(starts)}）"
-                f" · 起始 {f0 / fps_nom / 60.0:.2f} 分钟…",
+                f" · 起始 {max(0.0, f0 / fps_nom - container_start_time) / 60.0:.2f} 分钟…",
             )
             try:
                 sc = _analyze_scene_pixels(

@@ -26,6 +26,8 @@ def scene(
     zero_even: float = 0.0,
     zero_odd: float = 0.0,
     fft_mae_25: float = 1.0,
+    dup_even: float = 0.0,
+    dup_odd: float = 0.0,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         start_sec=start_sec,
@@ -36,6 +38,8 @@ def scene(
         dup_lt_020=dup,
         zero_even_rate=zero_even,
         zero_odd_rate=zero_odd,
+        dup_even_lt_1p0_rate=dup_even,
+        dup_odd_lt_1p0_rate=dup_odd,
         mae_even=mae_even,
         mae_odd=mae_odd,
         mae_ratio=mae_even / (mae_odd + 1e-9),
@@ -147,8 +151,37 @@ class SceneHoldTests(unittest.TestCase):
         s = scene(mae_even=0.03, mae_odd=0.08, zero_even=0.50, zero_odd=0.10)
         self.assertEqual(analyzer._scene_hold_kind(s), "")
 
+    def test_lossy_duplicate_parity_is_detected_without_bit_exact_frames(self):
+        # HEVC Main10 broadcast encode: a duplicated picture sits 0.02-0.20 MAE away
+        # from its predecessor, so the 0.05 near-zero rate stays far below 10%.
+        s = scene(mae_even=2.85, mae_odd=0.08, dup_even=0.22, dup_odd=1.0)
+        self.assertEqual(analyzer._scene_hold_kind(s), "odd")
+        flipped = scene(mae_even=0.09, mae_odd=3.19, dup_even=1.0, dup_odd=0.05)
+        self.assertEqual(analyzer._scene_hold_kind(flipped), "even")
+
+    def test_lossy_duplicate_on_both_parities_is_not_a_parity_hold(self):
+        # A static shot is near-identical on both sides and must stay unclassified.
+        s = scene(mae_even=0.06, mae_odd=0.07, dup_even=0.98, dup_odd=0.97)
+        self.assertEqual(analyzer._scene_hold_kind(s), "")
+
 
 class VerdictRegressionTests(unittest.TestCase):
+    def test_lossy_holds_with_clean_packets_are_a_duplicate_output(self):
+        # UHD broadcast encode: duplicated pictures ride on normal-size reference
+        # packets, so the <350 B window screen reports 0% while every sampled scene
+        # holds.  Pixel evidence must outrank the packet screen.
+        scenes = [
+            scene(start_sec=t, mae_even=2.85, mae_odd=0.08, dup_even=0.22, dup_odd=1.0, fft_mae_25=8.0)
+            for t in (17.6, 49.6, 81.6, 113.6, 145.6, 177.6)
+        ]
+        res = make_result(scenes, heavy_pct=0.0, tiny_pct=0.0)
+        analyzer._decide_verdict(res)
+        self.assertEqual(res.verdict_code, "dup")
+        self.assertEqual(res.verdict_confidence, "极高")
+        self.assertIn("像素确认 25 fps 重复帧输出", res.verdict_title)
+        self.assertIn("6 段中有 6 段出现交替保持", res.verdict_explanation)
+        self.assertIn("包筛查", res.verdict_explanation)
+
     def test_pixel_confirmed_holds_override_low_packet_share(self):
         # Below the packet-screen 10% gate, yet 4/6 decoded scenes are unambiguous holds.
         scenes = [

@@ -93,6 +93,50 @@ class SceneSeekAlignmentTests(unittest.TestCase):
         self.assertIn("-fps_mode", cmd)
         self.assertEqual(cmd[cmd.index("-fps_mode") + 1], "passthrough")
 
+    def test_scene_start_is_relative_to_the_container_start(self):
+        # A broadcast TS starting at 85986 s must still report a clip-relative time,
+        # otherwise the table reads "1435 分钟" for a 50 minute recording.
+        _, scene = self._run(np.array([9.998, 11.096, 12.059]), start_time=9.0)
+        self.assertAlmostEqual(scene.start_sec, self.F0 / self.FPS - 9.0, places=6)
+
+
+class SampleStartRangeTests(unittest.TestCase):
+    """The sample range must live in the same frame-index space as the windows.
+
+    ``win_stats`` rows carry absolute PTS x fps indices.  A container starting at a
+    large PTS offsets every row by that constant; a relative-only range then matches
+    nothing and the fallback samples the head of the file (a full-stream decode).
+    """
+
+    def _windows(self, offset: int, duration_sec: float, fps: float = 50.0) -> list[tuple]:
+        win_len = int(round(2.0 * fps))
+        n = int(duration_sec * fps) // win_len
+        rows = []
+        for i in range(n):
+            rows.append((offset + i * win_len, 4000.0, 5000.0, 1.25, 0.0, False, 0.0, 0.0))
+        return rows
+
+    def test_absolute_indices_are_sampled_inside_the_clip(self):
+        fps, dur, offset = 50.0, 600.0, 4_300_000
+        starts = analyzer._select_sample_starts(
+            fps, dur, self._windows(offset, dur, fps), n_scenes=6,
+            scene_dur_sec=5.0, bit_rate_mbps=36.0, frame_offset=offset,
+        )
+        self.assertEqual(len(starts), 6)
+        self.assertGreaterEqual(min(starts), offset)
+        self.assertLessEqual(max(starts), offset + int(dur * fps))
+        # Spread across the clip instead of collapsing onto its first seconds.
+        self.assertGreater(max(starts) - min(starts), int(dur * fps) * 0.5)
+
+    def test_zero_offset_keeps_the_previous_behaviour(self):
+        starts = analyzer._select_sample_starts(
+            50.0, 600.0, self._windows(0, 600.0), n_scenes=6,
+            scene_dur_sec=5.0, bit_rate_mbps=36.0, frame_offset=0,
+        )
+        self.assertEqual(len(starts), 6)
+        self.assertGreaterEqual(min(starts), 0)
+        self.assertLessEqual(max(starts), int(600.0 * 50.0))
+
 
 if __name__ == "__main__":
     unittest.main()

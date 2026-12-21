@@ -8,29 +8,21 @@
 
 每张截图附对应的 HTML 报告示例；报告为单文件离线页面，下载后用浏览器打开。
 
-**25 fps 插帧（补帧）至 60 fps**
+**25 fps 插帧（补帧）至 60 fps**（[HTML 报告示例](doc/reports/1-25fps-to-60fps-interpolation-report-v1.0.6.html)）
 
 ![25 fps 插帧（补帧）至 60 fps 的界面示例](doc/screenshots/1-25fps-to-60fps-interpolation-v1.0.6.png)
 
-[HTML 报告示例](doc/reports/1-25fps-to-60fps-interpolation-report-v1.0.6.html)
-
-**混合帧率（原生 50 fps 特征段 + 25 fps 重复帧段）**
+**混合帧率（原生 50 fps 特征段 + 25 fps 重复帧段）**（[HTML 报告示例](doc/reports/2-mixed-frame-rate-report-v1.0.6.html)）
 
 ![混合帧率的界面示例](doc/screenshots/2-mixed-frame-rate-v1.0.6.png)
 
-[HTML 报告示例](doc/reports/2-mixed-frame-rate-report-v1.0.6.html)
-
-**原生 50 fps**
+**原生 50 fps**（[HTML 报告示例](doc/reports/3-native-50fps-report-v1.0.6.html)）
 
 ![原生 50 fps 的界面示例](doc/screenshots/3-native-50fps-v1.0.6.png)
 
-[HTML 报告示例](doc/reports/3-native-50fps-report-v1.0.6.html)
-
-**疑似非原生 50 fps：25 fps 插帧（补帧）至 50 fps**
+**疑似非原生 50 fps：25 fps 插帧（补帧）至 50 fps**（[HTML 报告示例](doc/reports/4-25fps-to-50fps-interpolation-report-v1.0.6.html)）
 
 ![疑似非原生 50 fps 的界面示例](doc/screenshots/4-25fps-to-50fps-interpolation-v1.0.6.png)
-
-[HTML 报告示例](doc/reports/4-25fps-to-50fps-interpolation-report-v1.0.6.html)
 
 ---
 
